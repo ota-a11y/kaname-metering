@@ -376,8 +376,9 @@ export async function saveAdditionalMeterReadingDate(client: SupabaseClient, ass
 export async function loadContractUnits(
   client: SupabaseClient,
   assetId: string,
+  billingMonth: string,
 ): Promise<ContractUnit[]> {
-  const [contracts, billingUnits, order, initialMeterBilling] = await Promise.all([
+  const [contracts, billingUnits, order, initialMeterBilling, terminationBilling] = await Promise.all([
     client
       .from("lease_contract_unit")
       .select(
@@ -398,6 +399,9 @@ export async function loadContractUnits(
       .from("meter_reading_contract")
       .select("meter_reading_contract_id, tenant_id, row_no, invoice_number, split_label, split_items, surcharge_excluded, electric_billable, water_billable, gas_billable, electric_sum_mode, water_sum_mode, gas_sum_mode, units:meter_reading_contract_unit(unit_id), billingUnits:meter_reading_contract_billing_unit(lease_contract_billing_unit_id), items:meter_reading_contract_item(asset_meter_sub_item_id, is_billable, fixed_amount)")
       .eq("asset_id", assetId),
+    client.from("lease_contract_unit_termination_billing")
+      .select("lease_contract_unit_id,billing_method,settlement_start_month,contractUnit:lease_contract_unit!inner(unit:unit_master!inner(property_id))")
+      .eq("contractUnit.unit.property_id", assetId),
   ]);
   let meterBilling: { data: Array<Record<string, unknown>> | null; error: { message: string } | null } = initialMeterBilling;
   // DBマイグレーションの反映前でも、既存の検針画面を止めないよう従来の列だけで読み直す。
@@ -411,6 +415,10 @@ export async function loadContractUnits(
   fail("請求区画ごとの公共料金設定を読み込めませんでした", billingUnits.error);
   fail("テナントの並び順を読み込めませんでした", order.error);
   fail("テナントの請求設定を読み込めませんでした", meterBilling.error);
+  fail("退去後費用の設定を読み込めませんでした", terminationBilling.error);
+  const settlementUnitIds = new Set((terminationBilling.data ?? [])
+    .filter((row) => row.billing_method === "deposit_settlement" && row.settlement_start_month && String(row.settlement_start_month).slice(0, 7) <= billingMonth)
+    .map((row) => row.lease_contract_unit_id));
   const rank = new Map(
     (order.data ?? []).map((row) => [row.tenant_id, row.sort_order]),
   );
@@ -421,10 +429,30 @@ export async function loadContractUnits(
   type MeterBillingSetting = ContractUnit["meterBilling"][number] & { tenant_id: string };
   const storedMeterBilling = (meterBilling.data ?? []) as unknown as MeterBillingSetting[];
   const groupedContractUnitIds = new Set(billingRows.flatMap((row) => row.members.flatMap((member) => asArray(member.contractUnit).map((unit) => unit.lease_contract_unit_id))));
-  const rows = ((contracts.data ?? []) as unknown as ContractUnit[]).filter((row) => !groupedContractUnitIds.has(row.lease_contract_unit_id));
+  const rows: ContractUnit[] = ((contracts.data ?? []) as unknown as ContractUnit[]).filter((row) => !groupedContractUnitIds.has(row.lease_contract_unit_id)).map((row) => ({ ...row, settlement_lease_contract_unit_id: settlementUnitIds.has(row.lease_contract_unit_id) ? row.lease_contract_unit_id : null, settlement_unit_label: row.unit?.unit_name || row.unit?.unit_code || null }));
   for (const billing of billingRows) {
     const members = billing.members.flatMap((member) => asArray(member.contractUnit));
     const contract = Array.isArray(billing.contract) ? billing.contract[0] : billing.contract;
+    if (members.some((member) => settlementUnitIds.has(member.lease_contract_unit_id))) {
+      for (const member of members) {
+        const unit = asArray(member.unit)[0];
+        rows.push({
+          lease_contract_unit_id: member.lease_contract_unit_id,
+          lease_contract_billing_unit_id: billing.lease_contract_billing_unit_id,
+          settlement_lease_contract_unit_id: settlementUnitIds.has(member.lease_contract_unit_id) ? member.lease_contract_unit_id : null,
+          settlement_unit_label: unit?.unit_name || unit?.unit_code || null,
+          lease_start_date: member.lease_start_date,
+          lease_end_date: member.lease_end_date,
+          member_unit_ids: unit ? [unit.unit_id] : [],
+          member_units: unit ? [{ unit_id: unit.unit_id, unit_code: unit.unit_code, unit_name: unit.unit_name }] : [],
+          member_periods: [{ start: member.lease_start_date ?? contract?.contract_start_date ?? null, end: member.lease_end_date ?? contract?.actual_end_date ?? contract?.contract_end_date ?? null }],
+          unit: unit ? { ...unit, unit_type: "office" } : null,
+          contract: contract ?? null,
+          prices: billing.prices ?? [], categoryPrices: billing.categoryPrices ?? [], basics: billing.basics ?? [], meterTerms: billing.meterTerms ?? [], meterBilling: [],
+        });
+      }
+      continue;
+    }
     rows.push({
       lease_contract_unit_id: billing.lease_contract_billing_unit_id,
       lease_contract_billing_unit_id: billing.lease_contract_billing_unit_id,

@@ -71,6 +71,7 @@ import { annualFixedChargeActive } from "../lib/annualFixedCharge";
 import { surchargeAdjustmentShortfallExclusive } from "../lib/surchargeAdjustment";
 import { splitMeterReading, turnoverBoundary } from "../lib/turnoverMeterSplit";
 import { contractOccupancyDates, contractOccupiesUnitAt, turnoverOwnerForDate } from "../lib/turnoverContract";
+import { settlementBillingGroupKey, settlementConfirmedGroupKey } from '../lib/settlementBilling';
 import type { UnitPriceAdjustment } from "../lib/unitPriceAdjustment";
 import type {
   Asset,
@@ -158,16 +159,13 @@ type MainTab = "summary" | UtilityCategory | "buildingSettings" | "hotelAllocati
 type SaveState = "idle" | "saving" | "saved" | "error";
 type AmountCalculationScope = MeterSubItem["amount_calculation_scope"];
 
-function billingGroupKey(contract: ContractUnit | undefined) {
-  return contract?.meterBilling[0]?.meter_reading_contract_id
-    ?? contract?.contract?.tenant_id
-    ?? "unassigned";
-}
+const billingGroupKey = settlementBillingGroupKey;
 
 function billingGroupTenantName(contract: ContractUnit | undefined) {
   const name = contract?.contract?.tenant?.tenant_name ?? "—";
   const splitLabel = contract?.meterBilling[0]?.split_label?.trim();
-  return splitLabel ? `${name}（${splitLabel}）` : name;
+  const label = splitLabel ? `${name}（${splitLabel}）` : name;
+  return contract?.settlement_lease_contract_unit_id ? `${label}・敷金精算（${contract.settlement_unit_label || '区画'}）` : label;
 }
 
 function isUtilityBillingMonth(setting: AssetUtilitySetting | undefined, billingMonth: string) {
@@ -294,6 +292,7 @@ function buildConfirmedMeterAmounts({
   billingMonth,
   turnoverPeriod,
   chargePeriods,
+  enforceSettlementAttribution = false,
 }: {
   contracts: ContractUnit[];
   meters: MeterReadingRow[];
@@ -309,6 +308,7 @@ function buildConfirmedMeterAmounts({
   billingMonth: string;
   turnoverPeriod?: { start: string; end: string };
   chargePeriods?: Record<string, { start: string; end: string }>;
+  enforceSettlementAttribution?: boolean;
 }): ConfirmedMeterAmount[] {
   const splitPeriod = turnoverPeriod ?? {
     start: `${billingMonth}-01`,
@@ -317,6 +317,17 @@ function buildConfirmedMeterAmounts({
   const eligibleContracts = contracts.filter((row) =>
     ["office", "warehouse", "storage", "signage"].includes((row.unit?.unit_type ?? "").toLowerCase()),
   );
+  const settlementTenants = new Set(eligibleContracts.filter((contract) => contract.settlement_lease_contract_unit_id)
+    .map((contract) => contract.contract?.tenant_id).filter((id): id is string => Boolean(id))
+    .filter((id) => new Set(eligibleContracts.filter((contract) => contract.contract?.tenant_id === id).map(billingGroupKey)).size > 1));
+  const splitBillingUnits = new Set(eligibleContracts.filter((contract) => contract.lease_contract_billing_unit_id)
+    .map((contract) => contract.lease_contract_billing_unit_id!)
+    .filter((id) => new Set(eligibleContracts.filter((contract) => contract.lease_contract_billing_unit_id === id).map(billingGroupKey)).size > 1));
+  if (enforceSettlementAttribution && meters.some((meter) => meter.assignments.some((assignment) =>
+    (assignment.tenant_id && settlementTenants.has(assignment.tenant_id))
+    || (assignment.unit_id.startsWith('billing:') && splitBillingUnits.has(assignment.unit_id.slice(8)))))) {
+    throw new Error('通常請求と敷金精算にまたがるメーターがあります。区画ごとの使用量・配分を設定してください。');
+  }
   const lineItemName = (id: string | null) => id
     ? billingLineItems.find((item) => item.asset_billing_line_item_id === id)?.line_item_name ?? null
     : null;
@@ -359,6 +370,7 @@ function buildConfirmedMeterAmounts({
     const billingSetting = representative.meterBilling[0];
     const shared = {
       meter_reading_contract_id: billingSetting?.meter_reading_contract_id ?? null,
+      settlement_lease_contract_unit_id: representative.settlement_lease_contract_unit_id ?? null,
       tenant_id: tenantId,
       tenant_name: billingGroupTenantName(representative),
       row_no: billingSetting?.row_no ?? 1,
@@ -1004,7 +1016,7 @@ export function KanameterWorkspacePage({
       loadAssetUtilitySettings(supabase!, assetId),
       loadAssetMeterBuildingSetting(supabase!, assetId),
       loadMeteringConfiguration(supabase!, assetId),
-      loadContractUnits(supabase!, assetId),
+      loadContractUnits(supabase!, assetId, billingMonth),
       loadMeterManagement(supabase!, assetId),
       loadBillingLineItems(supabase!, assetId),
       loadMeterDateSettings(supabase!, assetId),
@@ -1385,7 +1397,7 @@ export function KanameterWorkspacePage({
           evidence: await loadSurchargeEvidence(supabase!, assetId, billingMonth, surcharge.asset_meter_surcharge_id),
         }))),
         loadMeterUnitPriceCalculations(supabase!, assetId, billingMonth),
-        loadContractUnits(supabase!, assetId),
+        loadContractUnits(supabase!, assetId, billingMonth),
       ]);
       const freshMeters = readingResults.flatMap((result) => result.rows);
       const monthStart = `${billingMonth}-01`;
@@ -1519,6 +1531,7 @@ export function KanameterWorkspacePage({
         billingMonth,
         turnoverPeriod: { start: monthStart, end: monthEnd },
         chargePeriods,
+        enforceSettlementAttribution: true,
       });
       await confirmMeterReadingMonth(supabase!, assetId, billingMonth, amounts);
       setSummaryMeters(freshMeters);
@@ -3027,7 +3040,7 @@ function SummaryView({
   const summaryRows = billingGroupIds.map((billingGroupId) => {
     const tenantContracts = eligibleContracts.filter((row) => billingGroupKey(row) === billingGroupId);
     const billingRows = confirmedRows.filter((row) =>
-      (row.meter_reading_contract_id ?? row.tenant_id) === billingGroupId,
+      settlementConfirmedGroupKey(row) === billingGroupId,
     );
     const groups = categoryColumns.map((group) => {
       const billableContracts = tenantContracts.filter((contract) => isContractCategoryBillable(contract, group.category));
@@ -4878,7 +4891,8 @@ function CustomItemTable({
           ? contract.contract?.tenant_id === meter.assignments[0].tenant_id
           : contract.unit?.unit_id === meter.assignments[0]?.unit_id,
     );
-  const splitBillingTenantIdsWithMultipleGroups = new Set([...splitBillingTenantIds].filter((tenantId) => {
+  const settlementTenantIds = new Set(contracts.filter((contract) => contract.settlement_lease_contract_unit_id).map((contract) => contract.contract?.tenant_id).filter((id): id is string => Boolean(id)));
+  const splitBillingTenantIdsWithMultipleGroups = new Set([...splitBillingTenantIds, ...settlementTenantIds].filter((tenantId) => {
     const groups = new Set(meters.flatMap((meter) => meter.assignments.flatMap((assignment) => {
       const contract = contracts.find((candidate) => candidate.unit?.unit_id === assignment.unit_id);
       return contract?.contract?.tenant_id === tenantId ? [billingGroupKey(contract)] : [];

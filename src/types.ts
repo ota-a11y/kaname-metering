@@ -36,6 +36,8 @@ export type MeterTag = {
   created_at?: string;
 };
 export type ContractUnit = {
+  settlement_lease_contract_unit_id?: string | null;
+  settlement_unit_label?: string | null;
   meterTerms: Array<{
     asset_meter_sub_item_id: string;
     price_mode: "fixed" | "amount" | "master_meter";
@@ -307,6 +309,7 @@ export type BillingLineItem = {
 };
 
 export type ConfirmedMeterAmount = {
+  settlement_lease_contract_unit_id?: string | null;
   meter_reading_contract_id: string | null;
   tenant_id: string;
   tenant_name: string;
