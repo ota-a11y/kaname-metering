@@ -846,6 +846,17 @@ td ul {
 .hotel-allocation-remove { height: 38px; padding: 0 9px; border: 0; background: transparent; color: #a63530; cursor: pointer; }
 .hotel-allocation-meter-summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 2px; border-bottom: 1px solid #e6eeea; }
 .hotel-allocation-meter-summary strong { color: #164c3d; white-space: nowrap; }
+.hotel-allocation-evidence { margin-top: 20px; overflow-x: auto; }
+.hotel-allocation-evidence h4 { margin: 0 0 10px; }
+.hotel-allocation-evidence table { width: 100%; border-collapse: collapse; }
+.hotel-allocation-evidence th, .hotel-allocation-evidence td { padding: 9px 12px; border-bottom: 1px solid #d9e3df; }
+.hotel-allocation-evidence th { text-align: left; }
+.hotel-allocation-evidence td { text-align: right; font-variant-numeric: tabular-nums; }
+.hotel-allocation-evidence thead, .hotel-allocation-evidence-total { background: #f1f6f4; }
+.hotel-allocation-previous-usage { display: grid; gap: 7px; max-width: 420px; margin-top: 20px; font-weight: 700; }
+.hotel-allocation-previous-usage span { display: flex; align-items: center; gap: 8px; }
+.hotel-allocation-previous-usage input { width: 180px; text-align: right; }
+.hotel-allocation-previous-usage small { color: #64746f; font-weight: 400; }
 @media (max-width: 800px) { .hotel-allocation-meter-row, .hotel-allocation-meter-row.with-method, .hotel-allocation-meter-columns, .hotel-allocation-meter-columns.with-method { grid-template-columns: 1fr 1fr; } .hotel-allocation-meter-value { text-align: left; } }
 @media (max-width: 650px) { .hotel-allocation { padding: 16px; } .hotel-allocation-heading { align-items: stretch; flex-direction: column; } }
 .surcharge-hotel-note { margin: -4px 0 12px; color: #a63530; font-size: 11px; line-height: 1.5; }
@@ -2006,26 +2017,11 @@ td ul {
     grid-template-columns: 1fr;
   }
 }
-.allocation-result-row td {
-  background: var(--surface, #fff);
-}
-
-.allocation-result-row .child-meter-mark {
-  color: #2563eb;
-}
-
-.allocation-parent-input-row td,
 .allocation-source-input-row td {
   background: #f3f4f6;
   color: #8a929d;
 }
 
-.allocation-parent-input-row .tenant-identity,
-.allocation-parent-input-row .floor-identity,
-.allocation-parent-input-row td:nth-child(4),
-.allocation-parent-input-row .reading-value,
-.allocation-parent-input-row .reading-entry-cell,
-.allocation-parent-input-row .allocation-source-usage,
 .allocation-source-input-row .tenant-identity,
 .allocation-source-input-row .floor-identity,
 .allocation-source-input-row .unit-identity,
@@ -2037,19 +2033,16 @@ td ul {
   color: inherit;
 }
 
-.allocation-result-row .allocation-result-label {
-  color: #2563eb;
-  font-weight: 700;
-  text-align: right;
-  white-space: nowrap;
-}
-
 .workspace-data-table tbody tr.allocation-block-row > td:last-child {
   border-right: 2px solid #64748b;
 }
 
 .allocation-source-meter-code {
   color: #c2413c;
+}
+
+.allocation-result-meter-code {
+  color: #2563eb;
 }
 
 .workspace-data-table tbody tr.combined-allocation-input-row .meter-code-with-tag {
@@ -2088,9 +2081,6 @@ td ul {
   border-bottom: 2px solid #64748b;
 }
 
-.workspace-data-table tbody tr.allocation-source-input-row + tr.allocation-result-row > td {
-  border-top: 1px dashed #64748b;
-}
 .special-calculations { padding: 8px 16px; }
 .special-calculations > span > button, .special-calculations > button { box-sizing: border-box; min-height: 38px; padding: 9px 14px; border: 1px solid #0d7058; border-radius: 5px; color: #0d7058; background: #fff; font-weight: 700; line-height: 1; cursor: pointer; }
 .meter-settings-actions > .special-calculations { display: flex; align-items: center; gap: 8px; padding: 0; }

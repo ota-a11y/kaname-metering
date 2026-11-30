@@ -72,6 +72,7 @@ import { surchargeAdjustmentShortfallExclusive } from "../lib/surchargeAdjustmen
 import { splitMeterReading, turnoverBoundary } from "../lib/turnoverMeterSplit";
 import { contractOccupancyDates, contractOccupiesUnitAt, turnoverOwnerForDate } from "../lib/turnoverContract";
 import { settlementBillingGroupKey, settlementConfirmedGroupKey } from '../lib/settlementBilling';
+import { groupUsageByRoundingPolicy, roundAllocationResult, roundToDigits } from '../lib/usageAggregation';
 import type { UnitPriceAdjustment } from "../lib/unitPriceAdjustment";
 import type {
   Asset,
@@ -138,9 +139,8 @@ const labels: Record<UtilityCategory, string> = {
   gas: "ガス",
 };
 const emptyCategoryDates = (): Record<UtilityCategory, string> => ({ electric: "", water: "", gas: "" });
-const effectiveInputMode = (meter: MeterReadingRow): "usage" | "reading" => meter.specialCalculation || meter.fixedValue ? "usage" : meter.subItem.input_mode === "mixed"
-  ? meter.use_reading_input ? "reading" : "usage"
-  : meter.subItem.input_mode;
+const effectiveInputMode = (meter: MeterReadingRow): "usage" | "reading" => meter.specialCalculation || meter.fixedValue ? "usage" : meter.use_reading_input || meter.subItem.input_mode === "reading"
+  ? "reading" : "usage";
 function readableTextColor(color: string) {
   const hex = color.replace("#", "");
   const red = Number.parseInt(hex.slice(0, 2), 16);
@@ -218,36 +218,18 @@ function contractUnitPriceForBillingMonth(
 }
 
 function calculateUsageCharge(
-  rows: Array<{ meterId: string; unitId?: string; chargeGroupId?: string; usageDigits?: number; usage: number; price: number | null; taxMode?: TaxMode }>,
+  rows: Array<{ meterId: string; unitId?: string; chargeGroupId?: string; usageDigits?: number; roundingDigits?: number | null; roundingMode?: "floor" | "round" | "ceil" | null; usage: number; price: number | null; taxMode?: TaxMode }>,
   digits: number,
   usageRoundingMode: "floor" | "round" | "ceil",
   scope: AmountCalculationScope,
 ) {
-  // 各使用量に集計桁数・端数処理を適用した後、指定された金額計算単位へ合算する。
-  // 金額の端数処理はメーターごとには行わず、区画／テナントの合計使用量 × 単価に対して一度だけ行う。
-  const roundedRows = rows.map((row) => ({
-    ...row,
-    usage: roundToDigits(row.usage, row.usageDigits ?? digits, usageRoundingMode),
-  }));
-  const buckets = new Map<string, typeof rows>();
-  const priceCount = new Set(
-    roundedRows.flatMap((row) => row.price == null ? [] : [row.price]),
-  ).size;
-  const hasMixedPrices = scope !== "meter" && priceCount > 1;
-  for (const row of roundedRows) {
-    const groupingKey = scope === "meter" ? row.meterId : scope === "unit" ? row.unitId ?? row.meterId : row.chargeGroupId ?? "tenant";
-    const key = `${groupingKey}:${String(row.price)}:${row.taxMode ?? ""}`;
-    buckets.set(key, [...(buckets.get(key) ?? []), row]);
-  }
-  const groups = Array.from(buckets.values()).map((group) => {
+  // 使用量は計算単位で合算してから一度だけ丸める。メーター行の表示用丸め値は使わない。
+  const groupingKey = (row: (typeof rows)[number]) => scope === "meter" ? row.meterId : scope === "unit" ? row.unitId ?? row.meterId : row.chargeGroupId ?? "tenant";
+  const amountGroups = groupUsageByRoundingPolicy(rows, (row) => `${groupingKey(row)}:${String(row.price)}:${row.taxMode ?? ""}`, digits, usageRoundingMode);
+  const usageGroups = groupUsageByRoundingPolicy(rows, groupingKey, digits, usageRoundingMode);
+  const groups = amountGroups.map(({ rows: group, usage }) => {
     const price = group[0]?.price;
     if (price == null) return { amount: 0, inclusiveAmount: null, taxMode: group[0]?.taxMode };
-    const rawUsage = group.reduce((groupSum, row) => groupSum + row.usage, 0);
-    // 単価ごとの金額計算でも、先にメーター単位で端数処理した使用量を合算する。
-    const groupDigits = Math.max(digits, ...group.map((row) => row.usageDigits ?? digits));
-    const usage = hasMixedPrices
-      ? rawUsage
-      : roundToDigits(rawUsage, groupDigits, usageRoundingMode);
     const taxMode = group[0]?.taxMode;
     const exclusiveUnitPrice = taxMode === "inclusive" ? exclusiveUnitPriceFromInclusive(price) : price;
     return {
@@ -258,7 +240,7 @@ function calculateUsageCharge(
   });
   const amount = groups.reduce((sum, group) => sum + group.amount, 0);
   return {
-    usage: roundedRows.reduce((sum, row) => sum + row.usage, 0),
+    usage: usageGroups.reduce((sum, group) => sum + group.usage, 0),
     amount,
     groups,
   };
@@ -458,7 +440,7 @@ function buildConfirmedMeterAmounts({
           const chargeRows = calculationMeters.flatMap((meter) => {
             if (meter.subItem.asset_meter_sub_item_id !== item.asset_meter_sub_item_id) return [];
             if (meter.is_allocation_source || isCombinedAllocationSource(meter, calculationMeters)) return [];
-            const totalUsage = calculatedMeterUsage(meter, calculationMeters, storedMeterUsage);
+            const totalUsage = unroundedMeterUsage(meter, calculationMeters, storedMeterUsage);
             return meter.assignments.flatMap((assignment) => {
               const hasTurnoverBreak = (meter.turnoverBreaks ?? []).some((row) => row.date >= itemPeriod.start && row.date < itemPeriod.end);
               const contract = hasTurnoverBreak
@@ -468,7 +450,9 @@ function buildConfirmedMeterAmounts({
                   : contractByUnitId.get(assignment.unit_id);
               if (!contract) return [];
               const price = priceFor(contract, item);
-              const usage = allocatedMeterUsage(meter, assignment.unit_id, calculationMeters, totalUsage);
+              const usage = isAllocationDisplayParent(meter)
+                ? allocatedMeterUsage(meter, assignment.unit_id, calculationMeters, totalUsage)
+                : totalUsage * meterAllocationShare(meter, assignment.unit_id, calculationMeters);
               const breaks = (meter.turnoverBreaks ?? []).filter((row) => row.date >= itemPeriod.start && row.date < itemPeriod.end);
               const mode = effectiveInputMode(meter);
               const finalValue = mode === "reading"
@@ -494,6 +478,8 @@ function buildConfirmedMeterAmounts({
                 segmentIndex: part.segmentIndex,
                 surchargeExclusionMode: meter.surcharge_exclusion_mode,
                 usageDigits: meter.fixedValue ? Math.max(item.aggregation_decimal_digits, fractionDigits(meter.fixedValue.usage)) : undefined,
+                roundingDigits: isAllocationDisplayParent(meter) ? meter.allocation_rounding_digits : null,
+                roundingMode: isAllocationDisplayParent(meter) ? meter.allocation_rounding_mode : null,
                 directAmount: meter.specialCalculation?.amountMode === "special"
                   ? meter.specialCalculation.billedAmount
                   : meter.fixedValue?.mode === "usage_amount" ? meter.fixedValue.amount : null,
@@ -511,13 +497,13 @@ function buildConfirmedMeterAmounts({
             const calculatedRows = group.filter((row) => row.directAmount == null);
             const calculated = calculateUsageCharge(calculatedRows, item.aggregation_decimal_digits, item.usage_rounding_mode, item.amount_calculation_scope);
             const calculation = {
-              usage: calculated.usage + directRows.reduce((sum, row) => sum + roundToDigits(row.usage, row.usageDigits ?? item.aggregation_decimal_digits, item.usage_rounding_mode), 0),
+              usage: calculated.usage + directRows.reduce((sum, row) => sum + roundToDigits(row.usage, row.roundingDigits ?? row.usageDigits ?? item.aggregation_decimal_digits, row.roundingMode ?? item.usage_rounding_mode), 0),
               groups: calculated.groups,
               amount: calculated.amount + directRows.reduce((sum, row) => sum + Number(row.directAmount), 0),
             };
             for (const row of group) {
               if (includesSurchargeBilling(row.surchargeExclusionMode)) {
-                const roundedUsage = roundToDigits(row.usage, row.usageDigits ?? item.aggregation_decimal_digits, item.usage_rounding_mode);
+                const roundedUsage = roundToDigits(row.usage, row.roundingDigits ?? row.usageDigits ?? item.aggregation_decimal_digits, row.roundingMode ?? item.usage_rounding_mode);
                 surchargeBillableUsage += roundedUsage;
                 surchargeBillableUsageByUnit.set(row.unitId, (surchargeBillableUsageByUnit.get(row.unitId) ?? 0) + roundedUsage);
               }
@@ -715,7 +701,7 @@ function roundedMeterUsage(meter: MeterReadingRow, usage: number) {
   return roundToDigits(usage, digits, meter.subItem.usage_rounding_mode);
 }
 
-function calculatedMeterUsage(
+function unroundedMeterUsage(
   meter: MeterReadingRow,
   meters: MeterReadingRow[],
   usageFor: (row: MeterReadingRow) => number,
@@ -728,7 +714,15 @@ function calculatedMeterUsage(
   } else {
     usage = billingAdjustedUsage(meter, adjustedMeterUsage(meter, meters, usageFor));
   }
-  return roundedMeterUsage(meter, usage);
+  return usage;
+}
+
+function calculatedMeterUsage(
+  meter: MeterReadingRow,
+  meters: MeterReadingRow[],
+  usageFor: (row: MeterReadingRow) => number,
+) {
+  return roundedMeterUsage(meter, unroundedMeterUsage(meter, meters, usageFor));
 }
 
 function storedMeterUsage(meter: MeterReadingRow) {
@@ -746,12 +740,12 @@ function meterAllocationShare(meter: MeterReadingRow, unitId: string, meters: Me
   const weightFor = (assignment: MeterReadingRow["assignments"][number]) => {
     if (assignment.allocation_method !== "meter_usage") return Number(assignment.allocation_weight ?? 1);
     const source = meters.find((candidate) => candidate.asset_meter_id === assignment.allocation_source_meter_id);
-    return source ? Math.max(0, calculatedMeterUsage(source, meters, storedMeterUsage)) : 0;
+    return source ? Math.max(0, unroundedMeterUsage(source, meters, storedMeterUsage)) : 0;
   };
   const commonWeight = meter.assignments.some((row) => row.allocation_method === "meter_usage")
     ? meter.allocation_common_source_meter_ids.reduce((sum, sourceId) => {
     const source = meters.find((candidate) => candidate.asset_meter_id === sourceId);
-    return sum + (source ? Math.max(0, calculatedMeterUsage(source, meters, storedMeterUsage)) : 0);
+    return sum + (source ? Math.max(0, unroundedMeterUsage(source, meters, storedMeterUsage)) : 0);
     }, 0)
     : 0;
   const total = meter.assignments.reduce((sum, row) => sum + weightFor(row), commonWeight);
@@ -760,10 +754,12 @@ function meterAllocationShare(meter: MeterReadingRow, unitId: string, meters: Me
 }
 
 function allocatedMeterUsage(meter: MeterReadingRow, unitId: string, meters: MeterReadingRow[], totalUsage: number) {
-  const usage = totalUsage * meterAllocationShare(meter, unitId, meters);
+  const share = meterAllocationShare(meter, unitId, meters);
+  const usage = totalUsage * share;
   if (!isAllocationDisplayParent(meter)) return usage;
-  return roundToDigits(
-    usage,
+  return roundAllocationResult(
+    totalUsage,
+    share,
     meter.allocation_rounding_digits ?? meter.subItem.aggregation_decimal_digits,
     meter.allocation_rounding_mode ?? meter.subItem.usage_rounding_mode,
   );
@@ -806,18 +802,9 @@ function orderAllocationMeterBlocks(meters: MeterReadingRow[]) {
       .map((sourceId) => byId.get(sourceId))
       .filter((source): source is MeterReadingRow => Boolean(source) && !isCombinedPositionSource(source!))
       .sort((left, right) => left.sort_order - right.sort_order)];
-    const precedingRegularCount = regularMeters.filter((candidate) => candidate.sort_order < meter.sort_order).length;
-    let seenRegular = 0;
-    let insertAt = result.length;
-    for (let index = 0; index < result.length; index += 1) {
-      if (isAllocationDisplayParent(result[index]) || sourceIds.has(result[index].asset_meter_id)) continue;
-      if (seenRegular === precedingRegularCount) {
-        insertAt = index;
-        break;
-      }
-      seenRegular += 1;
-    }
-    result.splice(insertAt, 0, ...block);
+    // The parent and its source meters are calculation inputs, not tenant meters.
+    // Keep their block outside all tenant rows so it cannot split a tenant's rowspan.
+    result.push(...block);
   }
   return result;
 }
@@ -2128,7 +2115,7 @@ export function KanameterWorkspacePage({
           })}
         </nav>
         <div className="sidebar-bottom">
-          <button type="button" className={`sidebar-main-link ${mainTab === "hotelAllocation" ? "active" : ""}`} onClick={() => setMainTab("hotelAllocation")}>ホテル棟公共料金按分</button>
+          <button type="button" className={`sidebar-main-link ${mainTab === "hotelAllocation" ? "active" : ""}`} onClick={() => setMainTab("hotelAllocation")}>公共料金按分</button>
           <div className="sidebar-user">
             <strong>{profile.employee?.employee_name ?? profile.email}</strong>
             <button type="button" onClick={() => void onSignOut()}>
@@ -2367,7 +2354,7 @@ export function KanameterWorkspacePage({
                 contracts={contracts}
                 billingMonth={billingMonth}
                 lockedSubItemId={meterSettingsItemId}
-                specialCalculationControls={<SpecialCalculations assetId={assetId} subItemId={selectedSubItem.asset_meter_sub_item_id} month={billingMonth} settings confirmed={status === 'confirmed'} onNotice={setNotice} onSaved={refreshMeterData} />}
+                specialCalculationControls={<SpecialCalculations assetId={assetId} subItemId={selectedSubItem.asset_meter_sub_item_id} month={billingMonth} settings confirmed={status === 'confirmed'} fukushimaUtility={/福島/.test(selectedAssetName) && (selectedSubItem.category === 'electric' || selectedSubItem.category === 'water') ? selectedSubItem.category : undefined} onNotice={setNotice} onSaved={refreshMeterData} />}
                 onChanged={refreshMeterData}
                 onSubItemSettingsChanged={(updated) => {
                   setSubItems((current) => current.map((item) => item.asset_meter_sub_item_id === updated.asset_meter_sub_item_id ? updated : item));
@@ -4118,7 +4105,7 @@ function SettingsView({
                       </select>
                     </div>
                   </td>
-                  <td><input type="checkbox" aria-label={`${meter.meter_code}を読取値で入力`} checked={effectiveInputMode(meter) === "reading"} disabled={saving || meter.subItem.input_mode !== "mixed"} title={meter.subItem.input_mode === "mixed" ? undefined : "データ入力方法が「メーターごとに選択」の場合に変更できます"} onChange={(event) => void changeInputOverride(meter, event.target.checked)} /></td>
+                  <td><input type="checkbox" aria-label={`${meter.meter_code}を読取値で入力`} checked={effectiveInputMode(meter) === "reading"} disabled={saving || meter.subItem.input_mode === "reading" || (meter.subItem.input_mode !== "mixed" && !isAllocationDisplayParent(meter))} title={meter.subItem.input_mode === "mixed" || isAllocationDisplayParent(meter) ? undefined : "メーターごとに選択する設定で変更できます"} onChange={(event) => void changeInputOverride(meter, event.target.checked)} /></td>
                   <td><div className="meter-adjustment-control">
                     <input type="checkbox" aria-label={`${meter.meter_code}の個別入力設定`} checked={meter.reading_decimal_digits != null || meter.usage_input_decimal_digits != null} disabled={saving || meter.is_allocation_source} onChange={(event) => event.target.checked ? openInputDigits(meter) : void disableInputDigits(meter)} />
                     {(meter.reading_decimal_digits != null || meter.usage_input_decimal_digits != null) && <button type="button" className="meter-adjustment-status" onClick={() => openInputDigits(meter)}>設定済み</button>}
@@ -4894,7 +4881,7 @@ function CustomItemTable({
   const settlementTenantIds = new Set(contracts.filter((contract) => contract.settlement_lease_contract_unit_id).map((contract) => contract.contract?.tenant_id).filter((id): id is string => Boolean(id)));
   const splitBillingTenantIdsWithMultipleGroups = new Set([...splitBillingTenantIds, ...settlementTenantIds].filter((tenantId) => {
     const groups = new Set(meters.flatMap((meter) => meter.assignments.flatMap((assignment) => {
-      const contract = contracts.find((candidate) => candidate.unit?.unit_id === assignment.unit_id);
+      const contract = contracts.find((candidate) => candidate.unit?.unit_id === assignment.unit_id || candidate.member_unit_ids?.includes(assignment.unit_id));
       return contract?.contract?.tenant_id === tenantId ? [billingGroupKey(contract)] : [];
     })));
     return groups.size > 1;
@@ -4950,6 +4937,7 @@ function CustomItemTable({
     return Number.isFinite(usage) ? usage : 0;
   };
   const meterUsage = (meter: MeterReadingRow) => calculatedMeterUsage(meter, meters, rawMeterUsage);
+  const rawChargeUsage = (meter: MeterReadingRow) => unroundedMeterUsage(meter, meters, rawMeterUsage);
   const showReadings = meters.some((meter) => effectiveInputMode(meter) === "reading");
   const comparisonRatio = (current: number, comparison: number | undefined) =>
     comparison == null || comparison === 0 ? null : (current / comparison) * 100;
@@ -4990,10 +4978,10 @@ function CustomItemTable({
       const source = assignment.allocation_source_meter_id
         ? meters.find((candidate) => candidate.asset_meter_id === assignment.allocation_source_meter_id)
         : combinedPositionSource ?? parent;
-      const contract = contracts.find((candidate) => candidate.unit?.unit_id === assignment.unit_id);
+      const contract = contracts.find((candidate) => candidate.unit?.unit_id === assignment.unit_id || candidate.member_unit_ids?.includes(assignment.unit_id));
       if (!source || !contract) return [];
       const digits = parent.allocation_rounding_digits ?? parent.subItem.aggregation_decimal_digits;
-      const usage = allocatedMeterUsage(parent, assignment.unit_id, meters, meterUsage(parent));
+      const usage = allocatedMeterUsage(parent, assignment.unit_id, meters, rawChargeUsage(parent));
       const previous = usageHistory.previous[parent.asset_meter_id] == null
         ? undefined
         : allocatedMeterUsage(parent, assignment.unit_id, meters, calculatedMeterUsage(parent, meters, (candidate) => usageHistory.previous[candidate.asset_meter_id] ?? 0));
@@ -5010,6 +4998,12 @@ function CustomItemTable({
     .filter((result) => isCombinedPositionSource(result.source))
     .map((result) => [result.source.asset_meter_id, result]));
   const allocationResults = allAllocationResults.filter((result) => !isCombinedPositionSource(result.source));
+  // A unit can receive an allocation without having a regular meter of its own.
+  const allocationOnlyResults = allocationResults.filter((result) => !meters.some((meter) =>
+    !isAllocationDisplayParent(meter) && !meter.is_allocation_source && !meter.is_rate_source &&
+    meter.assignments[0]?.unit_id === result.assignment.unit_id,
+  )).sort((left, right) => contracts.indexOf(left.contract) - contracts.indexOf(right.contract));
+  const attachedAllocationResults = allocationResults.filter((result) => !allocationOnlyResults.includes(result));
   const displayedMeterUsage = (meter: MeterReadingRow) => combinedResults.get(meter.asset_meter_id)?.usage ?? meterUsage(meter);
   // contracts は asset_billing_tenant_order（KANAMEのテナント請求順）で読み込まれている。
   // 入居テナント間はその順序を維持し、空室だけをレントロールの区画順の位置へ差し込む。
@@ -5095,7 +5089,9 @@ function CustomItemTable({
         unitId: targetMeter.assignments[0]?.unit_id,
         chargeGroupId: isSplitBillingContract(contractFor(targetMeter)) ? billingKey(targetMeter) : tenantKey(targetMeter),
         usageDigits: usageDigitsForMeter(targetMeter),
-        usage: displayedMeterUsage(targetMeter),
+        usage: combinedResults.get(targetMeter.asset_meter_id)?.usage ?? rawChargeUsage(targetMeter),
+        roundingDigits: combinedResults.get(targetMeter.asset_meter_id)?.parent.allocation_rounding_digits,
+        roundingMode: combinedResults.get(targetMeter.asset_meter_id)?.parent.allocation_rounding_mode,
         price: unitPrice(targetMeter),
         taxMode: isInclusiveContract(contractFor(targetMeter)) ? "inclusive" as const : "exclusive" as const,
       })), ...targetAllocations.map((result) => ({
@@ -5103,6 +5099,8 @@ function CustomItemTable({
         unitId: result.assignment.unit_id,
         chargeGroupId: isSplitBillingContract(result.contract) ? billingGroupKey(result.contract) : result.contract.contract?.tenant_id,
         usage: result.usage,
+        roundingDigits: result.parent.allocation_rounding_digits,
+        roundingMode: result.parent.allocation_rounding_mode,
         price: result.price,
         taxMode: isInclusiveContract(result.contract) ? "inclusive" as const : "exclusive" as const,
       }))],
@@ -5319,7 +5317,8 @@ function CustomItemTable({
             const allocationResultsForFloor = contract?.contract?.tenant_id
               ? allocationResults.filter((result) =>
                   result.contract.contract?.tenant_id === contract.contract?.tenant_id &&
-                  (result.contract.unit?.floor_label ?? "") === (unit?.floor_label ?? ""),
+                  (result.contract.unit?.floor_label ?? "") === (unit?.floor_label ?? "") &&
+                  attachedAllocationResults.includes(result),
                 )
               : [];
             const unitMeters = billableMeters.filter((row) => unitKey(row) === currentUnitKey);
@@ -5393,7 +5392,7 @@ function CustomItemTable({
               ? allocationResultsForUnit
               : [];
             const tenantAllocationResultCount = firstInTenant && currentTenantId && !allocationSource && !allocationParent
-              ? allocationResults.filter((result) => result.contract.contract?.tenant_id === currentTenantId).length
+              ? attachedAllocationResults.filter((result) => result.contract.contract?.tenant_id === currentTenantId).length
               : 0;
             const unitAllocationResultCount = firstInUnit && unit?.unit_id && !allocationSource && !allocationParent
               ? allocationResults.filter((result) => result.assignment.unit_id === unit.unit_id).length
@@ -5408,7 +5407,7 @@ function CustomItemTable({
             }} /></div>{state === "error" && <span className="save-error" title="保存エラー" />}</div>;
             return (
               <Fragment key={meter.asset_meter_id}>
-              <tr className={`${combinedResult ? "allocation-result-row tenant-allocation-result-row" : ""} ${firstInUnit ? "unit-group-start" : ""} ${lastInUnit && !tenantAllocationResults.length ? "unit-group-end" : ""} ${firstInTenant ? "tenant-group-start" : ""} ${lastInTenant && !tenantAllocationResults.length ? "tenant-group-end" : ""} ${isVacant ? "vacant-meter-row" : ""} ${allocationSource ? "allocation-source-input-row" : ""} ${allocationParent ? "allocation-parent-input-row allocation-block-start" : ""} ${combinedInputParent || combinedInputSource ? "combined-allocation-input-row" : ""} ${allocationParent || allocationOwner ? "allocation-block-row" : ""} ${lastAllocationSource ? "allocation-block-end" : ""}`}>
+              <tr className={`${firstInUnit ? "unit-group-start" : ""} ${lastInUnit && !tenantAllocationResults.length ? "unit-group-end" : ""} ${firstInTenant ? "tenant-group-start" : ""} ${lastInTenant && !tenantAllocationResults.length ? "tenant-group-end" : ""} ${isVacant ? "vacant-meter-row" : ""} ${allocationSource ? "allocation-source-input-row" : ""} ${allocationParent ? "allocation-parent-input-row allocation-block-start" : ""} ${combinedInputParent || combinedInputSource ? "combined-allocation-input-row" : ""} ${allocationParent || allocationOwner ? "allocation-block-row" : ""} ${lastAllocationSource ? "allocation-block-end" : ""}`}>
                 {firstInTenant && (
                   <td className="tenant-cell tenant-identity" rowSpan={tenantMeters.length + tenantAllocationResultCount}>
                     <span className="merged-value">
@@ -5419,7 +5418,7 @@ function CustomItemTable({
                     </span>
                   </td>
                 )}
-                {firstInFloor && <td className={`floor-identity ${floorEndsTenant ? "tenant-boundary" : ""}`} rowSpan={floorMeterCount + (!allocationSource && !allocationParent ? allocationResultsForFloor.length : 0)}><span className="merged-value">{formatFloor(allocationOwner?.assignments[0]?.unit?.floor_label ?? unit?.floor_label)}</span></td>}
+                {firstInFloor && <td className={`floor-identity ${floorEndsTenant ? "tenant-boundary" : ""}`} rowSpan={floorMeterCount + (!allocationSource && !allocationParent ? allocationResultsForFloor.length : 0)}><span className="merged-value">{allocationParent ? "—" : formatFloor(allocationOwner?.assignments[0]?.unit?.floor_label ?? unit?.floor_label)}</span></td>}
                 {firstInUnit && (
                   <>
                     <td className={`unit-identity ${unitEndsTenant ? "tenant-boundary" : ""}`} rowSpan={unitMeterCount + unitAllocationResultCount}><span className="merged-value">{allocationOwner || tenantOnlyAssignment ? "—" : meter.is_rate_source ? "大元メーター" : unit?.unit_name || unit?.unit_code || "未割当"}</span></td>
@@ -5471,8 +5470,8 @@ function CustomItemTable({
                 <td className="numeric">{calculationOnly ? "—" : formatComparison(comparisonRatio(currentUsage, previousYearUsage))}</td>
               </tr>
               {tenantAllocationResults.map((result) => (
-                <tr className="allocation-result-row tenant-allocation-result-row unit-group-end tenant-group-end" key={`allocation-result:${result.parent.asset_meter_id}:${result.assignment.unit_id}`}>
-                  <td className="allocation-result-label"><strong className="meter-code-with-tag">{result.source.tag && <span className="meter-tag-badge" style={{ backgroundColor: result.source.tag.color, color: readableTextColor(result.source.tag.color) }}>{result.source.tag.tag_name}</span>}<span>└{result.parent.meter_label ?? result.parent.meter_code} 按分</span></strong></td>
+                <tr className="unit-group-end tenant-group-end" key={`allocation-result:${result.parent.asset_meter_id}:${result.assignment.unit_id}`}>
+                  <td><strong className="meter-code-with-tag">{result.source.tag && <span className="meter-tag-badge" style={{ backgroundColor: result.source.tag.color, color: readableTextColor(result.source.tag.color) }}>{result.source.tag.tag_name}</span>}<span className="allocation-result-meter-code">└{result.parent.meter_label ?? result.parent.meter_code} 按分</span></strong></td>
                   {showsInclusiveAndExclusiveAmounts && <td className={`numeric unit-price-cell ${unitPriceClass(result.price)}`}>{unitPricesForDisplay(result.price, result.contract).inclusive == null ? "—" : formatYen(unitPricesForDisplay(result.price, result.contract).inclusive)}</td>}
                   <td className={`numeric unit-price-cell ${unitPriceClass(result.price)}`}>{formatYen(unitPricesForDisplay(result.price, result.contract).exclusive)}</td>
                   {showReadings && <><td className="numeric reading-value">—</td><td className="numeric reading-value">—</td></>}
@@ -5485,6 +5484,46 @@ function CustomItemTable({
               ))}
               </Fragment>
             );
+          })}
+          {allocationOnlyResults.map((result, index) => {
+            const unit = result.contract.unit;
+            const prices = unitPricesForDisplay(result.price, result.contract);
+            const tenantKey = (row: AllocationResult) => row.contract.contract?.tenant_id ?? row.assignment.unit_id;
+            const unitKey = (row: AllocationResult) => `${tenantKey(row)}:${row.assignment.unit_id}:${isSplitBillingContract(row.contract) ? billingGroupKey(row.contract) : ""}`;
+            const floorKey = (row: AllocationResult) => `${tenantKey(row)}:${row.contract.unit?.floor_label ?? ""}`;
+            const firstInTenant = index === 0 || tenantKey(allocationOnlyResults[index - 1]) !== tenantKey(result);
+            const lastInTenant = index === allocationOnlyResults.length - 1 || tenantKey(allocationOnlyResults[index + 1]) !== tenantKey(result);
+            const firstInUnit = index === 0 || unitKey(allocationOnlyResults[index - 1]) !== unitKey(result);
+            const lastInUnit = index === allocationOnlyResults.length - 1 || unitKey(allocationOnlyResults[index + 1]) !== unitKey(result);
+            const firstInFloor = index === 0 || floorKey(allocationOnlyResults[index - 1]) !== floorKey(result);
+            const tenantResults = allocationOnlyResults.filter((row) => tenantKey(row) === tenantKey(result));
+            const unitResults = allocationOnlyResults.filter((row) => unitKey(row) === unitKey(result));
+            const floorResults = allocationOnlyResults.filter((row) => floorKey(row) === floorKey(result));
+            const nextAfterUnit = allocationOnlyResults[index + unitResults.length];
+            const unitEndsTenant = firstInUnit && (!nextAfterUnit || tenantKey(nextAfterUnit) !== tenantKey(result));
+            const nextAfterFloor = allocationOnlyResults[index + floorResults.length];
+            const floorEndsTenant = firstInFloor && (!nextAfterFloor || tenantKey(nextAfterFloor) !== tenantKey(result));
+            const unitCharge = chargeForMeters([], unitResults);
+            const tenantCharge = chargeForMeters([], tenantResults);
+            const unitDigits = Math.max(...unitResults.map((row) => row.digits));
+            return <tr className={`${firstInUnit ? "unit-group-start" : ""} ${lastInUnit ? "unit-group-end" : ""} ${firstInTenant ? "tenant-group-start" : ""} ${lastInTenant ? "tenant-group-end" : ""}`} key={`allocation-only:${result.parent.asset_meter_id}:${result.assignment.unit_id}`}>
+              {firstInTenant && <td className="tenant-cell tenant-identity" rowSpan={tenantResults.length}><span className="merged-value"><TenantNameWithRounding name={result.contract.contract?.tenant?.tenant_name ?? "空室"} contracts={tenantResults.map((row) => row.contract)} /></span></td>}
+              {firstInFloor && <td className={`floor-identity ${floorEndsTenant ? "tenant-boundary" : ""}`} rowSpan={floorResults.length}><span className="merged-value">{formatFloor(unit?.floor_label)}</span></td>}
+              {firstInUnit && <td className={`unit-identity ${unitEndsTenant ? "tenant-boundary" : ""}`} rowSpan={unitResults.length}><span className="merged-value">{unit?.unit_name || unit?.unit_code || "未割当"}</span></td>}
+              <td><strong className="meter-code-with-tag allocation-result-meter-code">└{result.parent.meter_label ?? result.parent.meter_code} 按分</strong></td>
+              {showsInclusiveAndExclusiveAmounts && <td className="numeric unit-price-cell">{prices.inclusive == null ? "—" : formatYen(prices.inclusive)}</td>}
+              <td className="numeric unit-price-cell">{formatYen(prices.exclusive)}</td>
+              {showReadings && <><td className="numeric reading-value">—</td><td className="numeric reading-value">—</td></>}
+              <td className="numeric meter-usage"><strong>{formatUsage(result.usage, result.digits)}</strong></td>
+              {showsUnitUsage && firstInUnit && <td className={`numeric unit-total ${unitEndsTenant ? "tenant-boundary" : ""}`} rowSpan={unitResults.length}><span className="merged-value">{formatUsage(unitCharge.usage, unitDigits)}</span></td>}
+              {showsUnitAmount && firstInUnit && <td className={`numeric unit-amount ${unitEndsTenant ? "tenant-boundary" : ""}`} rowSpan={unitResults.length}><span className="merged-value">{formatYen(unitCharge.amount)}</span></td>}
+              {firstInTenant && <><td className="numeric tenant-total" rowSpan={tenantResults.length}>{formatUsage(tenantCharge.usage, result.digits)}</td>
+              <td className="numeric tenant-total" rowSpan={tenantResults.length}>{formatYen(tenantCharge.amount)}</td></>}
+              <td className="numeric">{result.previous == null ? "—" : formatUsage(result.previous, result.digits)}</td>
+              <td className="numeric">{formatComparison(comparisonRatio(result.usage, result.previous))}</td>
+              <td className="numeric">{result.previousYear == null ? "—" : formatUsage(result.previousYear, result.digits)}</td>
+              <td className="numeric">{formatComparison(comparisonRatio(result.usage, result.previousYear))}</td>
+            </tr>;
           })}
           {!meters.length && (
             <tr>
@@ -6405,13 +6444,6 @@ function exclusiveAmountFromInclusive(
     : taxRoundingMode === "round"
       ? Math.round(rawExclusiveAmount)
       : Math.floor(rawExclusiveAmount);
-}
-
-function roundToDigits(value: number, digits: number, mode: "floor" | "round" | "ceil") {
-  const factor = 10 ** digits;
-  if (mode === "ceil") return Math.ceil(value * factor) / factor;
-  if (mode === "floor") return Math.floor(value * factor) / factor;
-  return Math.round(value * factor) / factor;
 }
 
 function fractionDigits(value: number) {

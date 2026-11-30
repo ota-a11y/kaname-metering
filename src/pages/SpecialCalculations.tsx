@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react';
 import { supabase } from '../lib/supabase';
-import { calculateSpecial, type CalculationDefinition, type CalculationField } from '../lib/specialCalculation';
+import { calculateSpecial, fukushimaAllocationName, fukushimaAllocationTemplate, type CalculationDefinition, type CalculationField, type FukushimaAllocationUtility } from '../lib/specialCalculation';
 import { createMeter, reorderMeters } from '../lib/meteringRepository';
 
 type Saved = { id: string; name: string; definition: CalculationDefinition; output_asset_meter_id?: string | null; amount_mode?: 'fixed_unit_price' | 'special' };
@@ -14,7 +14,7 @@ const formatNumberInput = (value: string | undefined) => {
   if (!Number.isFinite(numeric)) return value;
   return `${numeric.toLocaleString('ja-JP')}${decimal === undefined ? '' : `.${decimal}`}`;
 };
-export function SpecialCalculations({ assetId, subItemId, month, settings, confirmed, onNotice, onSaved }: { assetId: string; subItemId: string; month: string; settings: boolean; confirmed: boolean; onNotice?: (message: string) => void; onSaved?: () => void | Promise<void> }) {
+export function SpecialCalculations({ assetId, subItemId, month, settings, confirmed, fukushimaUtility, onNotice, onSaved }: { assetId: string; subItemId: string; month: string; settings: boolean; confirmed: boolean; fukushimaUtility?: FukushimaAllocationUtility; onNotice?: (message: string) => void; onSaved?: () => void | Promise<void> }) {
   const [items, setItems] = useState<Saved[]>([]);
   const [meters, setMeters] = useState<Meter[]>([]);
   const [editing, setEditing] = useState<Saved | null>(null);
@@ -90,20 +90,16 @@ export function SpecialCalculations({ assetId, subItemId, month, settings, confi
     setBusy(false);
     if (entries.error || saved.error || previousReadings.error) { setMessage((entries.error || saved.error || previousReadings.error)!.message); return; }
     setMeterValues(Object.fromEntries((entries.data ?? []).map(e => [e.asset_meter_id, e.usage_amount == null ? null : Number(e.usage_amount)])));
-    const nextInputs = { ...(saved.data?.inputs ?? {}) };
+    const nextInputs: Record<string, string> = Object.fromEntries(Object.entries(saved.data?.inputs ?? {}).map(([key, value]) => [key, String(value)]));
     const carryovers = Object.fromEntries((previousReadings.data ?? []).map(row => [row.field_key, row.current_reading]));
-    if (!saved.data && !previousReadings.data?.length) {
-      const previous = await supabase!.from('meter_reading_month_special_calculation').select('inputs').eq('calculation_id', item.id).lt('billing_month', `${month}-01`).order('billing_month', { ascending: false }).limit(1).maybeSingle();
-      for (const field of item.definition.fields.filter(f => f.source === 'reading')) {
-        const value = previous.data?.inputs?.[`${field.key}_current`];
-        if (value != null) nextInputs[`${field.key}_previous`] = value;
-      }
-    }
     for (const field of item.definition.fields.filter(f => f.source === 'reading')) {
-      if (carryovers[field.key] != null) nextInputs[`${field.key}_previous`] = String(carryovers[field.key]);
+      nextInputs[`${field.key}_previous`] = carryovers[field.key] == null ? '' : String(carryovers[field.key]);
     }
     setInputs(nextInputs);
-    setRunning({ ...item, definition: saved.data?.definition_snapshot ?? item.definition });
+    const definition = (saved.data?.definition_snapshot ?? item.definition) as CalculationDefinition;
+    setRunning({ ...item, definition: item.name === fukushimaAllocationName('electric')
+      ? { ...definition, fields: definition.fields.map(field => field.source === 'reading' ? { ...field, rounding: 'round' as const, digits: 0 } : field) }
+      : definition });
   };
   let result: ReturnType<typeof calculateSpecial> | null = null;
   let calculationError = '';
@@ -132,7 +128,7 @@ export function SpecialCalculations({ assetId, subItemId, month, settings, confi
     {settings && <button type="button" onClick={() => { setMessage(''); setManaging(true); }}>特殊計算を管理</button>}
     {!settings && items.map(item => <span key={item.id}><button type="button" className="meter-settings-link" disabled={busy} onClick={() => void openRun(item)}>{item.name}</button></span>)}
     {message && <p role="status">{message}</p>}
-    {managing && !editing && <div className="calculator-modal-backdrop" role="presentation" onMouseDown={() => setManaging(false)}><section className="calculator-modal special-calculation-manager-modal" role="dialog" aria-modal="true" aria-label="特殊計算の管理" onMouseDown={event => event.stopPropagation()}><header><div><p className="eyebrow">SPECIAL CALCULATION</p><h2>特殊計算の管理</h2></div><button type="button" className="calculator-modal-close" aria-label="閉じる" onClick={() => setManaging(false)}>×</button></header><p>新規登録するか、登録済みの特殊計算を選択して編集します。</p><div className="special-calculation-manager-list"><button type="button" className="primary" onClick={() => setEditing({ id: crypto.randomUUID(), name: '', amount_mode: 'special', definition: { fields: [], usageKey: 'usage', amountKey: 'amount', amountMode: 'special' } })}>＋ 新しい特殊計算を登録</button>{items.map(item => <button type="button" key={item.id} onClick={() => setEditing(structuredClone(item))}>{item.name}を編集</button>)}</div></section></div>}
+    {managing && !editing && <div className="calculator-modal-backdrop" role="presentation" onMouseDown={() => setManaging(false)}><section className="calculator-modal special-calculation-manager-modal" role="dialog" aria-modal="true" aria-label="特殊計算の管理" onMouseDown={event => event.stopPropagation()}><header><div><p className="eyebrow">SPECIAL CALCULATION</p><h2>特殊計算の管理</h2></div><button type="button" className="calculator-modal-close" aria-label="閉じる" onClick={() => setManaging(false)}>×</button></header><p>新規登録するか、登録済みの特殊計算を選択して編集します。</p><div className="special-calculation-manager-list"><button type="button" className="primary" onClick={() => setEditing({ id: crypto.randomUUID(), name: '', amount_mode: 'special', definition: { fields: [], usageKey: 'usage', amountKey: 'amount', amountMode: 'special' } })}>＋ 新しい特殊計算を登録</button>{fukushimaUtility && !items.some(item => item.name === fukushimaAllocationName(fukushimaUtility)) && <button type="button" onClick={() => setEditing({ id: crypto.randomUUID(), name: fukushimaAllocationName(fukushimaUtility), amount_mode: 'fixed_unit_price', definition: fukushimaAllocationTemplate(fukushimaUtility) })}>＋ {fukushimaAllocationName(fukushimaUtility)}を登録</button>}{items.map(item => <button type="button" key={item.id} onClick={() => setEditing(structuredClone(item))}>{item.name}を編集</button>)}</div></section></div>}
     {(editing || running) && <div className="calculator-modal-backdrop" role="presentation" onMouseDown={() => { setEditing(null); setRunning(null); }}><section className="calculator-modal special-calculation-modal" role="dialog" aria-modal="true" aria-label="特殊計算" onMouseDown={event => event.stopPropagation()}>
       <header><div><p className="eyebrow">SPECIAL CALCULATION</p><h2>{editing ? '特殊計算の登録' : `${running!.name}の特殊計算`}</h2></div><button type="button" className="calculator-modal-close" aria-label="閉じる" onClick={() => { setEditing(null); setRunning(null); }}>×</button></header>
       {message && <p role="status">{message}</p>}
@@ -155,7 +151,7 @@ export function SpecialCalculations({ assetId, subItemId, month, settings, confi
         <footer><button type="button" className="primary" disabled={busy} onClick={() => void saveDefinition()}>{busy ? '保存中…' : '登録する'}</button></footer>
       </> : <>
         <div className="calculator-tax-mode">対象請求月：<strong>{month}</strong>　参照メーターは保存済み使用量を使用します。</div>
-        <div className="special-monthly-fields">{running!.definition.fields.filter(f => f.source === 'input' || f.source === 'reading').map((field) => field.source === 'reading' ? <fieldset key={field.key}><legend>{field.label}</legend><div className="special-reading-inputs"><div className="calculator-result-field"><span>前月指針</span><strong>{inputs[`${field.key}_previous`]?.trim() ? Number(inputs[`${field.key}_previous`]).toLocaleString('ja-JP', { maximumFractionDigits: 6 }) : '—'}</strong></div><label><span>当月指針</span><input type="text" inputMode="decimal" disabled={confirmed} value={formatNumberInput(inputs[`${field.key}_current`])} onChange={e => setInputs({ ...inputs, [`${field.key}_current`]: normalizeNumberInput(e.target.value) })} /></label><label><span>乗率</span><input type="number" min="1" step="1" disabled={confirmed} value={field.multiplier ?? 1} onChange={e => setRunning(current => current && ({ ...current, definition: { ...current.definition, fields: current.definition.fields.map((candidate) => candidate.key === field.key ? { ...candidate, multiplier: Number(e.target.value) } : candidate) } }))} /></label><div className="calculator-result-field"><span>使用量</span><strong>{inputs[`${field.key}_current`]?.trim() && inputs[`${field.key}_previous`]?.trim() ? ((Number(inputs[`${field.key}_current`]) - Number(inputs[`${field.key}_previous`])) * (field.multiplier ?? 1)).toLocaleString('ja-JP', { maximumFractionDigits: 6 }) : '—'}</strong></div></div></fieldset> : <label className="special-direct-input" key={field.key}><span>{field.label}</span><input type="text" inputMode="decimal" disabled={confirmed} value={formatNumberInput(inputs[field.key])} onChange={e => setInputs({ ...inputs, [field.key]: normalizeNumberInput(e.target.value) })} /></label>)}</div>
+        <div className="special-monthly-fields">{running!.definition.fields.filter(f => f.source === 'input' || f.source === 'reading').map((field) => field.source === 'reading' ? <fieldset key={field.key}><legend>{field.label}</legend><div className="special-reading-inputs"><div className="calculator-result-field"><span>前月の読取値</span><strong>{inputs[`${field.key}_previous`]?.trim() ? Number(inputs[`${field.key}_previous`]).toLocaleString('ja-JP', { maximumFractionDigits: 6 }) : '前月未登録'}</strong></div><label><span>今回指針</span><input type="text" inputMode="decimal" disabled={confirmed} value={formatNumberInput(inputs[`${field.key}_current`])} onChange={e => setInputs({ ...inputs, [`${field.key}_current`]: normalizeNumberInput(e.target.value) })} /></label><label><span>乗率</span><input type="number" min="1" step="1" disabled={confirmed} value={field.multiplier ?? 1} onChange={e => setRunning(current => current && ({ ...current, definition: { ...current.definition, fields: current.definition.fields.map((candidate) => candidate.key === field.key ? { ...candidate, multiplier: Number(e.target.value) } : candidate) } }))} /></label><div className="calculator-result-field"><span>使用量</span><strong>{inputs[`${field.key}_current`]?.trim() && inputs[`${field.key}_previous`]?.trim() ? ((Number(inputs[`${field.key}_current`]) - Number(inputs[`${field.key}_previous`])) * (field.multiplier ?? 1)).toLocaleString('ja-JP', { maximumFractionDigits: 6 }) : '—'}</strong></div></div></fieldset> : <label className="special-direct-input" key={field.key}><span>{field.label}</span><input type="text" inputMode="decimal" disabled={confirmed} value={formatNumberInput(inputs[field.key])} onChange={e => setInputs({ ...inputs, [field.key]: normalizeNumberInput(e.target.value) })} /></label>)}</div>
         {calculationError && <p role="alert">{calculationError}</p>}
         {result && <><details className="special-calculation-details"><summary>計算明細を確認</summary><table><tbody>{running!.definition.fields.map(field => <tr key={field.key}><th>{field.label}</th><td>{result!.values[field.key].toLocaleString('ja-JP', { maximumFractionDigits: 6 })}</td></tr>)}</tbody></table></details><div className="calculator-unit-price-result"><div className="calculator-price-output"><span>計算使用量</span><strong>{result.usage.toLocaleString()}</strong></div><div className="calculator-price-output"><span>税別金額</span><strong>{result.amount == null ? '固定単価から計算' : `${result.amount.toLocaleString()}円`}</strong></div></div></>}
         <p>保存すると、メーター設定で指定した通常行の使用量・金額へ反映します。</p>

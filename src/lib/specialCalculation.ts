@@ -68,3 +68,27 @@ export function taiseiTemplate(): CalculationDefinition {
   add('usage', '請求使用量', 'formula', 'usage2+usage3'); add('amount', '請求税別金額', 'formula', 'amount2+amount3');
   return { fields, usageKey: 'usage', amountKey: 'amount', amountMode: 'special' };
 }
+
+export type FukushimaAllocationUtility = 'electric' | 'water';
+export const fukushimaAllocationName = (utility: FukushimaAllocationUtility) => `福島ホテル按分用${utility === 'electric' ? '電気' : '水道'}`;
+
+export function fukushimaAllocationTemplate(utility: FukushimaAllocationUtility): CalculationDefinition {
+  const electric = [
+    ['hotelPower2', 'ホテル動力盤 No.2', 10], ['hotelPower1', 'ホテル動力盤 No.1', 10],
+    ['hotelLight2', 'ホテル電灯盤 No.2', 10], ['hotelLight1', 'ホテル電灯盤 No.1', 10],
+    ['wh44', '保安動力盤 WH44', 1], ['wh45', '保安動力盤 WH45', 1],
+    ['wh35', '防災動力盤 WH35', 1], ['whs32', '防災電灯盤 WHS32', 1], ['whs31', '防災電灯盤 WHS31', 1],
+  ] as const;
+  const water = [
+    ['cooling', '冷却用補給水'], ['hotWater', '低層用貯湯槽'],
+    ['north', '1・2階北側'], ['guestToilet', '1階客用便所'],
+    ['south', '2階南側'], ['highRise', 'ホテル高層主管'],
+  ] as const;
+  const readings = utility === 'electric' ? electric : water.map(([key, label]) => [key, label, 1] as const);
+  const fields: CalculationField[] = readings.map(([key, label, multiplier]) => ({
+    key, label, source: 'reading', expression: '', multiplier,
+    rounding: utility === 'electric' ? 'round' : 'none', digits: utility === 'electric' ? 0 : 3,
+  }));
+  fields.push({ key: 'usage', label: 'ホテル側使用量合計', source: 'formula', expression: readings.map(([key]) => key).join('+'), rounding: 'none', digits: 3 });
+  return { fields, usageKey: 'usage', amountKey: 'amount', amountMode: 'fixed_unit_price' };
+}

@@ -6,6 +6,17 @@ export type HotelAllocationMeterItem = { id: string; name: string; meterId: stri
 export type HotelAllocationMeterGroup = { hotel: HotelAllocationMeterItem[]; tenant: HotelAllocationMeterItem[] };
 export type HotelAllocationSpecialResult = { calculation_id: string; result_snapshot: Record<string, number> };
 
+export function combineMonthlySpecialResults(current: HotelAllocationSpecialResult[], previous: HotelAllocationSpecialResult[]): HotelAllocationSpecialResult[] {
+  const prior = new Map(previous.map(row => [row.calculation_id, row.result_snapshot]));
+  return current.map(row => ({
+    calculation_id: row.calculation_id,
+    result_snapshot: Object.fromEntries(Object.entries(row.result_snapshot).map(([key, value]) => {
+      const previousValue = prior.get(row.calculation_id)?.[key];
+      return [key, Number.isFinite(value) && previousValue !== undefined && Number.isFinite(previousValue) ? value + previousValue : NaN];
+    })),
+  }));
+}
+
 export function calculateHotelAllocation(
   building: HotelAllocationBuilding,
   utility: HotelAllocationUtility,
@@ -14,8 +25,9 @@ export function calculateHotelAllocation(
   group: HotelAllocationMeterGroup | undefined,
   meters: MeterReadingRow[],
   specialResults: HotelAllocationSpecialResult[],
+  usageOverrides: Record<string, number | null> = {},
 ) {
-  if (utility !== 'electric' || !group?.hotel.length) return null;
+  if (utility === 'gas' || (building !== 'fukushima' && utility !== 'electric') || !group?.hotel.length) return null;
   const amountRaw = draft[`${building}:${utility}:${month}:amount`] ?? '';
   const totalRaw = draft[`${building}:${utility}:${month}:totalUsage`] ?? '';
   const amount = amountRaw.trim() ? Number(amountRaw.replace(/,/g, '')) : NaN;
@@ -33,6 +45,7 @@ export function calculateHotelAllocation(
       return typeof value === 'number' && Number.isFinite(value) ? value : null;
     }
     const meter = meters.find(candidate => candidate.asset_meter_id === row.meterId);
+    if (Object.prototype.hasOwnProperty.call(usageOverrides, row.meterId)) return usageOverrides[row.meterId];
     const value = meter?.fixedValue?.usage ?? meter?.entry?.usage_amount;
     return value == null ? null : Number(value);
   };
@@ -41,12 +54,16 @@ export function calculateHotelAllocation(
   if ([...hotelValues, ...tenantValues].some(value => value == null || !Number.isFinite(value))) return null;
   const rawHotelUsage = hotelValues.reduce<number>((sum, value) => sum + (value ?? 0), 0)
     - tenantValues.reduce<number>((sum, value) => sum + (value ?? 0), 0);
-  if (rawHotelUsage < 0 || rawHotelUsage > totalUsage) return null;
-  const hotelAmount = Math.round(amount / totalUsage * rawHotelUsage);
+  if (rawHotelUsage < 0 || (utility !== 'water' && rawHotelUsage > totalUsage)) return null;
+  // 福島の水道按分表はホテル2か月分の使用量合計を小数第2位に丸めて金額に乗じる。
+  const amountBasisUsage = building === 'fukushima' && utility === 'water'
+    ? Math.round((rawHotelUsage + Number.EPSILON) * 100) / 100 : rawHotelUsage;
+  const hotelAmount = Math.round(amount / totalUsage * amountBasisUsage);
+  const hotelUsage = Math.round(rawHotelUsage);
   return {
     rawHotelUsage,
-    hotelUsage: Math.round(rawHotelUsage),
-    buildingUsage: Math.round(totalUsage - rawHotelUsage),
+    hotelUsage,
+    buildingUsage: totalUsage - hotelUsage,
     hotelAmount,
     buildingAmount: amount - hotelAmount,
   };
