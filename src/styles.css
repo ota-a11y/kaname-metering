@@ -797,11 +797,11 @@ td ul {
 .hotel-allocation-heading { display: flex; justify-content: space-between; align-items: end; gap: 20px; }
 .hotel-allocation-heading h2 { margin: 0 0 8px; }
 .hotel-allocation-heading p, .hotel-allocation-month, .hotel-allocation-note { color: #64746f; }
-.hotel-allocation-heading label { display: grid; gap: 6px; min-width: 160px; font-weight: 700; }
-.hotel-allocation-heading-actions { display: grid; grid-template-columns: 160px max-content; grid-template-rows: auto 38px; column-gap: 12px; row-gap: 6px; align-items: stretch; }
-.hotel-allocation-heading-actions .hotel-allocation-building-picker { grid-column: 1; grid-row: 1 / 3; display: grid; grid-template-rows: auto 38px; gap: 6px; min-width: 0; }
+.hotel-allocation-heading label { display: grid; gap: 6px; margin: 0; min-width: 160px; font-weight: 700; }
+.hotel-allocation-heading-actions { display: flex; align-items: flex-end; gap: 12px; }
+.hotel-allocation-heading-actions .hotel-allocation-building-picker { display: grid; grid-template-rows: auto 38px; gap: 6px; width: 160px; min-width: 0; }
 .hotel-allocation-heading-actions select { height: 38px; box-sizing: border-box; }
-.hotel-allocation-heading-actions .hotel-allocation-open-metering { grid-column: 2; grid-row: 2; }
+.hotel-allocation-heading-actions .hotel-allocation-open-metering { align-self: flex-end; }
 .hotel-allocation-open-metering { align-self: flex-end; height: 38px; box-sizing: border-box; padding: 0 14px; border: 1px solid #17604f; border-radius: 5px; color: #17604f; background: white; cursor: pointer; white-space: nowrap; }
 .hotel-allocation-open-metering:hover { background: #e9f5f0; }
 .hotel-allocation-open-metering:disabled { opacity: .5; cursor: default; }
@@ -810,7 +810,9 @@ td ul {
 .hotel-allocation-card h3 { margin: 0 0 18px; }
 .hotel-allocation-card-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .hotel-allocation-card-heading h3 { margin: 0; }
-.hotel-allocation-card-heading button { padding: 7px 12px; border: 1px solid #17604f; border-radius: 4px; color: #17604f; background: white; cursor: pointer; }
+.hotel-allocation-action { padding: 7px 12px; border: 1px solid #17604f; border-radius: 5px; color: #17604f; background: white; cursor: pointer; white-space: nowrap; }
+.hotel-allocation-action:hover { background: #e9f5f0; }
+.hotel-allocation-action:disabled { opacity: .45; cursor: default; }
 .hotel-allocation-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px; }
 .hotel-allocation-fields label { display: grid; gap: 7px; font-weight: 600; }
 .hotel-allocation-fields label span { display: flex; align-items: center; gap: 6px; }
@@ -821,6 +823,33 @@ td ul {
 .hotel-allocation-results small { color: #64746f; }
 .hotel-allocation-note { margin: 15px 0 0; font-size: 12px; }
 .hotel-allocation-error { color: #b84136; }
+.hotel-allocation-method { display: inline-flex; align-items: center; gap: 12px; margin: 14px 0; font-weight: 700; }
+.hotel-allocation-method select { min-width: 170px; }
+.hotel-allocation-percentage { margin: 16px 0; }
+.hotel-allocation-percent-grid { display: grid; grid-template-columns: 26px minmax(155px, 1.2fr) minmax(90px, .6fr) minmax(240px, 1.4fr) minmax(160px, 1fr) auto; align-items: center; gap: 8px 10px; margin-top: 12px; }
+.hotel-allocation-percent-item { display: contents; }
+.hotel-allocation-drag-handle { cursor: grab; user-select: none; color: #64746f; text-align: center; font-size: 19px; }
+.hotel-allocation-drag-handle:active { cursor: grabbing; }
+.hotel-allocation-source { display: flex; gap: 8px; align-items: center; min-width: 0; }
+.hotel-allocation-source select { min-width: 0; flex: 1; }
+.hotel-allocation-ratio { display: flex; flex: 0 0 86px; align-items: center; gap: 4px; }
+.hotel-allocation-percent-grid .hotel-allocation-ratio input { width: 66px; min-width: 66px; box-sizing: border-box; text-align: right; }
+.hotel-allocation-meter-dropdown { position: relative; min-width: 0; }
+.hotel-allocation-meter-dropdown summary { padding: 9px 11px; border: 1px solid #cbd8d3; border-radius: 5px; cursor: pointer; background: white; }
+.hotel-allocation-meter-options { position: absolute; z-index: 10; top: 100%; right: 0; width: min(390px, 80vw); max-height: 260px; overflow: auto; padding: 6px; border: 1px solid #cbd8d3; border-radius: 5px; background: white; box-shadow: 0 8px 24px #183b3226; }
+.hotel-allocation-meter-choice { display: flex !important; align-items: flex-start !important; gap: 8px !important; padding: 7px; font-size: 12px; cursor: pointer; }
+.hotel-allocation-meter-choice:hover { background: #eef7f3; }
+.hotel-allocation-meter-choice input { width: auto !important; margin: 2px 0 0; }
+.hotel-allocation-meter-choice span { display: grid; gap: 2px; }
+.hotel-allocation-meter-choice small { color: #64746f; }
+.hotel-allocation-percent-grid > strong { padding-bottom: 6px; border-bottom: 1px solid #d9e2de; }
+.hotel-allocation-percent-grid label { display: flex; align-items: center; gap: 4px; }
+.hotel-allocation-percent-grid input { min-width: 0; width: 100%; }
+.hotel-allocation-percent-result { display: grid; gap: 6px; margin-top: 14px; padding: 12px; background: #f1f6f4; border-radius: 5px; }
+.hotel-allocation-percent-result-row { display: grid; grid-template-columns: minmax(140px, 1fr) minmax(90px, auto) minmax(90px, auto); gap: 6px 16px; align-items: baseline; padding: 7px 0; border-top: 1px solid #d9e2de; }
+.hotel-allocation-percent-result-row > span:nth-child(n + 2) { text-align: right; font-variant-numeric: tabular-nums; }
+.hotel-allocation-percent-result-row > small { grid-column: 1 / -1; }
+@media (max-width: 700px) { .hotel-allocation-percent-grid { display: block; } .hotel-allocation-percent-grid > strong { display: none; } .hotel-allocation-percent-item { display: grid; grid-template-columns: 26px 1fr; gap: 8px; margin: 10px 0; padding: 10px; border: 1px solid #d9e2de; } .hotel-allocation-percent-item > :not(.hotel-allocation-drag-handle) { grid-column: 2; } .hotel-allocation-drag-handle { grid-column: 1; grid-row: 1 / 6; } }
 .hotel-allocation-switches { display: flex; gap: 2px; margin: 20px 0; border-bottom: 1px solid #d9e2de; }
 .hotel-allocation-switches button { min-width: 72px; padding: 10px 14px; border: 0; border-bottom: 3px solid transparent; background: transparent; color: #65756f; font-weight: 700; cursor: pointer; }
 .hotel-allocation-switches button.utility-electric.active { border-color: #d4a600; color: #795f00; }

@@ -1,0 +1,13 @@
+import { createClient } from '@supabase/supabase-js';
+const url = process.env.LOCAL_SUPABASE_URL;
+const key = process.env.LOCAL_SERVICE_ROLE_KEY;
+if (!url?.startsWith('http://127.0.0.1:54321') || !key) throw new Error('Local Supabase credentials required');
+const client = createClient(url, key, { auth: { autoRefreshToken: false, persistSession: false } });
+const email = 'tester@local.test';
+const { data: employees, error: employeeError } = await client.from('employee_master').select('employee_id').eq('email', email).limit(1);
+if (employeeError || !employees?.[0]) throw employeeError ?? new Error('Synthetic employee missing');
+const { data: created, error: userError } = await client.auth.admin.createUser({ email, password: 'LocalTest-2026!', email_confirm: true });
+if (userError) throw userError;
+const { error: profileError } = await client.from('user_profiles').update({ employee_id: employees[0].employee_id, role: 'admin', account_status: 'active', must_change_password: false, approved_at: new Date().toISOString() }).eq('user_id', created.user.id);
+if (profileError) throw profileError;
+console.log(`Created local test user: ${email}`);

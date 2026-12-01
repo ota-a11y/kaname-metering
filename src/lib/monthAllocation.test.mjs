@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { calculateMonthAllocation, evaluateAllocationAmountExpression, formatAllocationAmountInput, parseMonthAllocationRatio, ratioForAllocationMode } from "./monthAllocation.ts";
+import { calculateMonthAllocation, calculateMonthAllocationUsage, evaluateAllocationAmountExpression, formatAllocationAmountInput, parseMonthAllocationRatio, ratioForAllocationMode } from "./monthAllocation.ts";
 
 test("配賦率の合計を1に補正せず、各区画に設定率を掛ける", () => {
   const result = calculateMonthAllocation("1000", [
@@ -43,4 +43,17 @@ test("按分元金額の数式を計算し、配賦額に反映する", () => {
 test("全区画の配賦方法を切り替えても乗率を保つ", () => {
   assert.deepEqual(ratioForAllocationMode(0.4, "fraction"), { mode: "fraction", numerator: "0.4", denominator: "1" });
   assert.deepEqual(ratioForAllocationMode({ mode: "fraction", numerator: "2", denominator: "5" }, "multiplier"), { mode: "multiplier", value: "0.4" });
+});
+
+test("使用量にも保存済みの割合を適用し、設定桁数で丸める", () => {
+  assert.deepEqual(calculateMonthAllocationUsage("1,001", [
+    { id: "A", ratio: { mode: "fraction", numerator: "1", denominator: "3" } },
+    { id: "B", ratio: { mode: "multiplier", value: "0.5" } },
+  ], 2), [{ id: "A", usage: 333.67 }, { id: "B", usage: 500.5 }]);
+  const target = [{ id: "A", ratio: { mode: "fraction", numerator: "1", denominator: "3" } }];
+  assert.equal(calculateMonthAllocationUsage("10", target, 2, "floor")[0].usage, 3.33);
+  assert.equal(calculateMonthAllocationUsage("10", target, 2, "ceil")[0].usage, 3.34);
+  assert.equal(calculateMonthAllocationUsage("10", target, 1, "round")[0].usage, 3.3);
+  assert.throws(() => calculateMonthAllocationUsage("-1", [], 2));
+  assert.throws(() => calculateMonthAllocationUsage("10", target, 5));
 });

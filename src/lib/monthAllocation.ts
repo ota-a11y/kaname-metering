@@ -1,3 +1,4 @@
+type UsageRoundingMode = "floor" | "round" | "ceil";
 export type MonthAllocationTarget = {
   id: string;
   ratio: MonthAllocationRatio;
@@ -102,4 +103,15 @@ export function calculateMonthAllocation(amountInput: string, targets: MonthAllo
     return { id: target.id, ratio, amount };
   });
   return { billedAmount, rows };
+}
+
+export function calculateMonthAllocationUsage(usageInput: string, targets: MonthAllocationTarget[], digits: number, mode: UsageRoundingMode = "round") {
+  const usage = evaluateAllocationAmountExpression(usageInput);
+  if (usage == null) throw new Error("使用量は0以上の数値で入力してください。");
+  if (!Number.isInteger(digits) || digits < 0 || digits > 4) throw new Error("使用量の小数桁数は0～4で指定してください。");
+  const factor = 10 ** digits;
+  return targets.map(({ id, ratio }) => {
+    const scaled = usage * allocationRatioValue(ratio) * factor;
+    return { id, usage: (mode === "ceil" ? Math.ceil(scaled) : mode === "floor" ? Math.floor(scaled) : Math.round(scaled)) / factor };
+  });
 }

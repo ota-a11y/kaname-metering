@@ -1,0 +1,30 @@
+services:
+  kanameter:
+    image: node:22-alpine
+    working_dir: /app
+    volumes:
+      - ${KANAMETER_DIR}:/app
+      - kanameter_modules:/app/node_modules
+    environment:
+      VITE_SUPABASE_URL: http://127.0.0.1:54321
+      VITE_SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY}
+      VITE_TEST_AUTH: "true"
+    command: sh -c "npm ci && npm run dev -- --host 0.0.0.0 --port 5176 --strictPort"
+    ports:
+      - "127.0.0.1:5176:5176"
+  kaname:
+    image: node:22-alpine
+    working_dir: /app
+    volumes:
+      - ${KANAME_DIR}:/app
+      - kaname_modules:/app/node_modules
+    environment:
+      VITE_SUPABASE_URL: http://127.0.0.1:54321
+      VITE_SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY}
+      VITE_TEST_AUTH: "true"
+    command: sh -c "npm ci && npm run dev -- --host 0.0.0.0 --port 5177 --strictPort"
+    ports:
+      - "127.0.0.1:5177:5177"
+volumes:
+  kanameter_modules:
+  kaname_modules:

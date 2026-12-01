@@ -60,12 +60,13 @@ import {
   updateMeterTag,
 } from "../lib/meteringRepository";
 import { supabase } from "../lib/supabase";
+import { loadHotelAllocationDraft, loadHotelAllocationSettings, waitForHotelAllocationWrites, type SavedHotelAllocationSettings } from '../lib/hotelAllocationRepository';
 import { SpecialCalculations } from './SpecialCalculations';
 import { HotelUtilityAllocation } from './HotelUtilityAllocation';
-import { calculateHotelAllocation, type HotelAllocationBuilding, type HotelAllocationMeterGroup, type HotelAllocationSpecialResult } from '../lib/hotelAllocation';
+import { calculateHotelAllocation, calculateOsakaElectricPercentageAllocation, osakaElectricMeterValues, type HotelAllocationBuilding, type HotelAllocationMeterGroup, type HotelAllocationSpecialResult, type OsakaElectricAllocationItem } from '../lib/hotelAllocation';
 import { surchargeAssignmentIncluded } from '../lib/surchargeAssignment';
 import { includesSurchargeBilling, includesSurchargeDenominator, type SurchargeExclusionMode } from '../lib/surchargeExclusion';
-import { allocationRatioValue, calculateMonthAllocation, evaluateAllocationAmountExpression, formatAllocationAmountInput, ratioForAllocationMode, type MonthAllocationMode, type MonthAllocationRatio } from "../lib/monthAllocation";
+import { allocationRatioValue, calculateMonthAllocation, calculateMonthAllocationUsage, evaluateAllocationAmountExpression, formatAllocationAmountInput, ratioForAllocationMode, type MonthAllocationMode, type MonthAllocationRatio } from "../lib/monthAllocation";
 import { contractBasicChargeAmount, isBasicChargeBillable, prorateUtilityFixedAmount } from "../lib/basicCharge";
 import { annualFixedChargeActive } from "../lib/annualFixedCharge";
 import { surchargeAdjustmentShortfallExclusive } from "../lib/surchargeAdjustment";
@@ -270,6 +271,8 @@ function buildConfirmedMeterAmounts({
   unitPriceCalculations,
   billingLineItems,
   monthlyFixedCharges,
+  allocatedUsages = {},
+  allocatedUsageSettings = {},
   annualFixedMonths = {},
   billingMonth,
   turnoverPeriod,
@@ -286,6 +289,8 @@ function buildConfirmedMeterAmounts({
   unitPriceCalculations: Record<string, MeterUnitPriceCalculation>;
   billingLineItems: BillingLineItem[];
   monthlyFixedCharges: Record<string, number>;
+  allocatedUsages?: Record<string, number>;
+  allocatedUsageSettings?: Record<string, { digits: number; mode: "floor" | "round" | "ceil" }>;
   annualFixedMonths?: Record<string, number>;
   billingMonth: string;
   turnoverPeriod?: { start: string; end: string };
@@ -407,6 +412,7 @@ function buildConfirmedMeterAmounts({
           });
           if (!unitAmounts.length) continue;
           const amount = unitAmounts.reduce((sum, unitAmount) => sum + unitAmount, 0);
+          const usage = billableContracts.reduce((sum, contract) => sum + (allocatedUsages[`${contract.lease_contract_unit_id}|${item.asset_meter_sub_item_id}`] ?? 0), 0);
           rows.push({
             ...shared,
             category,
@@ -415,13 +421,13 @@ function buildConfirmedMeterAmounts({
             source_name: item.sub_item_name,
             asset_billing_line_item_id: item.asset_billing_line_item_id,
             line_item_name: lineItemName(item.asset_billing_line_item_id),
-            usage_amount: 0,
+            usage_amount: usage,
             usage_unit: categorySetting.usage_unit,
             unit_price: null,
             ...invoiceDisplayFor(item, billableContracts),
             amount,
-            usage_rounding_digits: null,
-            usage_rounding_mode: null,
+            usage_rounding_digits: allocatedUsageSettings[item.asset_meter_sub_item_id]?.digits ?? item.aggregation_decimal_digits,
+            usage_rounding_mode: allocatedUsageSettings[item.asset_meter_sub_item_id]?.mode ?? item.usage_rounding_mode,
             tax_mode: "exclusive",
           });
           continue;
@@ -950,7 +956,9 @@ export function KanameterWorkspacePage({
   const [monthlyFixedCharges, setMonthlyFixedCharges] = useState<Record<string, number>>({});
   const [annualFixedMonths, setAnnualFixedMonths] = useState<Record<string, number>>({});
   const [calculatedAllocationCharges, setCalculatedAllocationCharges] = useState<Record<string, number>>({});
-  const [allocationDraft, setAllocationDraft] = useState<{ subItemId: string; amount: string; amountSource: "manual" | "import"; sourceReference: string | null; deductionSubItemId: string | null; mode: MonthAllocationMode; ratios: Record<string, MonthAllocationRatio> } | null>(null);
+  const [calculatedAllocationUsages, setCalculatedAllocationUsages] = useState<Record<string, number>>({});
+  const [allocationUsageSettings, setAllocationUsageSettings] = useState<Record<string, { digits: number; mode: "floor" | "round" | "ceil" }>>({});
+  const [allocationDraft, setAllocationDraft] = useState<{ subItemId: string; amount: string; usage: string; allocateUsage: boolean; usageDigits: number; usageRoundingMode: "floor" | "round" | "ceil"; amountSource: "manual" | "import"; sourceReference: string | null; deductionSubItemId: string | null; mode: MonthAllocationMode; ratios: Record<string, MonthAllocationRatio> } | null>(null);
   const [allocationModalOpen, setAllocationModalOpen] = useState(false);
   const [allocationSaving, setAllocationSaving] = useState(false);
   const [rolloverValues, setRolloverValues] = useState<Record<string, number>>({});
@@ -1461,6 +1469,8 @@ export function KanameterWorkspacePage({
         .eq("billing_month", `${billingMonth}-01`);
       if (allocationLoadError) throw allocationLoadError;
       const calculatedAllocationAmounts: Record<string, number> = {};
+      const calculatedAllocationUsageAmounts: Record<string, number> = {};
+      const usageSettings: Record<string, { digits: number; mode: "floor" | "round" | "ceil" }> = {};
       const fixedChargesWithoutAllocations = Object.fromEntries(Object.entries(monthlyFixedCharges).filter(([key]) =>
         !subItems.some((item) => item.calculation_mode === "allocated_amount" && key.endsWith(`|${item.asset_meter_sub_item_id}`)),
       ));
@@ -1482,7 +1492,7 @@ export function KanameterWorkspacePage({
       });
       for (const item of subItems.filter((candidate) => candidate.calculation_mode === "allocated_amount")) {
         const saved = savedAllocations?.find((row) => row.asset_meter_sub_item_id === item.asset_meter_sub_item_id);
-        if (!saved || saved.source_reference === allocationRatiosOnlyMarker) continue;
+        if (!saved) continue;
         const savedRatios = (saved.allocation_ratios ?? {}) as Record<string, unknown>;
         const mode: MonthAllocationMode = savedRatios._mode === "fraction" ? "fraction" : "multiplier";
         const deductionSubItemId = typeof savedRatios._deduct_sub_item_id === "string" ? savedRatios._deduct_sub_item_id : null;
@@ -1491,12 +1501,21 @@ export function KanameterWorkspacePage({
           item.asset_meter_sub_item_id,
         ).filter((contract) => contract.contract?.tenant_id && contract.unit?.unit_id);
         const deduction = allocationDeductionAmount(allocationDeductionRows, deductionSubItemId, item.tax_mode);
-        const sourceAmount = netAllocationSourceAmount(Number(saved.billed_amount), deduction);
-        const calculated = calculateMonthAllocation(String(sourceAmount), targetContracts.map((contract) => ({
-          id: contract.lease_contract_unit_id,
-          ratio: ratioForAllocationMode(savedRatios[contract.lease_contract_unit_id], mode),
-        })), item.tax_mode);
-        calculated.rows.forEach((row) => { calculatedAllocationAmounts[`${row.id}|${item.asset_meter_sub_item_id}`] = row.amount; });
+        if (saved.source_reference !== allocationRatiosOnlyMarker) {
+          const sourceAmount = netAllocationSourceAmount(Number(saved.billed_amount), deduction);
+          const calculated = calculateMonthAllocation(String(sourceAmount), targetContracts.map((contract) => ({
+            id: contract.lease_contract_unit_id,
+            ratio: ratioForAllocationMode(savedRatios[contract.lease_contract_unit_id], mode),
+          })), item.tax_mode);
+          calculated.rows.forEach((row) => { calculatedAllocationAmounts[`${row.id}|${item.asset_meter_sub_item_id}`] = row.amount; });
+        }
+        if (savedRatios._allocate_usage === true && savedRatios._source_usage != null) {
+          usageSettings[item.asset_meter_sub_item_id] = { digits: typeof savedRatios._usage_digits === "number" ? savedRatios._usage_digits : item.aggregation_decimal_digits, mode: savedRatios._usage_rounding_mode === "floor" || savedRatios._usage_rounding_mode === "ceil" ? savedRatios._usage_rounding_mode : "round" };
+          calculateMonthAllocationUsage(String(savedRatios._source_usage), targetContracts.map((contract) => ({
+            id: contract.lease_contract_unit_id,
+            ratio: ratioForAllocationMode(savedRatios[contract.lease_contract_unit_id], mode),
+          })), typeof savedRatios._usage_digits === "number" ? savedRatios._usage_digits : item.aggregation_decimal_digits, savedRatios._usage_rounding_mode === "floor" || savedRatios._usage_rounding_mode === "ceil" ? savedRatios._usage_rounding_mode : "round").forEach((row) => { calculatedAllocationUsageAmounts[`${row.id}|${item.asset_meter_sub_item_id}`] = row.usage; });
+        }
       }
       const amounts = buildConfirmedMeterAmounts({
         contracts: freshPeriodContracts,
@@ -1514,6 +1533,8 @@ export function KanameterWorkspacePage({
           )),
           ...calculatedAllocationAmounts,
         },
+        allocatedUsages: calculatedAllocationUsageAmounts,
+        allocatedUsageSettings: usageSettings,
         annualFixedMonths,
         billingMonth,
         turnoverPeriod: { start: monthStart, end: monthEnd },
@@ -1668,6 +1689,8 @@ export function KanameterWorkspacePage({
   useEffect(() => {
     if (!assetId || !subItems.some((item) => item.calculation_mode === "allocated_amount")) {
       setCalculatedAllocationCharges({});
+      setCalculatedAllocationUsages({});
+      setAllocationUsageSettings({});
       return;
     }
     let cancelled = false;
@@ -1679,6 +1702,8 @@ export function KanameterWorkspacePage({
         if (cancelled) return;
         if (loadError) { setError(loadError.message); return; }
         const calculated: Record<string, number> = {};
+        const calculatedUsages: Record<string, number> = {};
+        const usageSettings: Record<string, { digits: number; mode: "floor" | "round" | "ceil" }> = {};
         const fixedChargesWithoutAllocations = Object.fromEntries(Object.entries(monthlyFixedCharges).filter(([key]) =>
           !subItems.some((item) => item.calculation_mode === "allocated_amount" && key.endsWith(`|${item.asset_meter_sub_item_id}`)),
         ));
@@ -1698,7 +1723,7 @@ export function KanameterWorkspacePage({
         });
         for (const item of subItems.filter((candidate) => candidate.calculation_mode === "allocated_amount")) {
           const saved = data?.find((row) => row.asset_meter_sub_item_id === item.asset_meter_sub_item_id);
-          if (!saved || saved.source_reference === allocationRatiosOnlyMarker) continue;
+          if (!saved) continue;
           const savedRatios = (saved.allocation_ratios ?? {}) as Record<string, unknown>;
           const mode: MonthAllocationMode = savedRatios._mode === "fraction" ? "fraction" : "multiplier";
           const deductionSubItemId = typeof savedRatios._deduct_sub_item_id === "string" ? savedRatios._deduct_sub_item_id : null;
@@ -1707,14 +1732,25 @@ export function KanameterWorkspacePage({
             item.asset_meter_sub_item_id,
           ).filter((contract) => contract.contract?.tenant_id && contract.unit?.unit_id);
           const deduction = allocationDeductionAmount(deductionRows, deductionSubItemId, item.tax_mode);
-          const sourceAmount = netAllocationSourceAmount(Number(saved.billed_amount), deduction);
-          const allocation = calculateMonthAllocation(String(sourceAmount), targetContracts.map((contract) => ({
-            id: contract.lease_contract_unit_id,
-            ratio: ratioForAllocationMode(savedRatios[contract.lease_contract_unit_id], mode),
-          })), item.tax_mode);
-          allocation.rows.forEach((row) => { calculated[`${row.id}|${item.asset_meter_sub_item_id}`] = row.amount; });
+          if (saved.source_reference !== allocationRatiosOnlyMarker) {
+            const sourceAmount = netAllocationSourceAmount(Number(saved.billed_amount), deduction);
+            const allocation = calculateMonthAllocation(String(sourceAmount), targetContracts.map((contract) => ({
+              id: contract.lease_contract_unit_id,
+              ratio: ratioForAllocationMode(savedRatios[contract.lease_contract_unit_id], mode),
+            })), item.tax_mode);
+            allocation.rows.forEach((row) => { calculated[`${row.id}|${item.asset_meter_sub_item_id}`] = row.amount; });
+          }
+          if (savedRatios._allocate_usage === true && savedRatios._source_usage != null) {
+            usageSettings[item.asset_meter_sub_item_id] = { digits: typeof savedRatios._usage_digits === "number" ? savedRatios._usage_digits : item.aggregation_decimal_digits, mode: savedRatios._usage_rounding_mode === "floor" || savedRatios._usage_rounding_mode === "ceil" ? savedRatios._usage_rounding_mode : "round" };
+            calculateMonthAllocationUsage(String(savedRatios._source_usage), targetContracts.map((contract) => ({
+              id: contract.lease_contract_unit_id,
+              ratio: ratioForAllocationMode(savedRatios[contract.lease_contract_unit_id], mode),
+            })), typeof savedRatios._usage_digits === "number" ? savedRatios._usage_digits : item.aggregation_decimal_digits, savedRatios._usage_rounding_mode === "floor" || savedRatios._usage_rounding_mode === "ceil" ? savedRatios._usage_rounding_mode : "round").forEach((row) => { calculatedUsages[`${row.id}|${item.asset_meter_sub_item_id}`] = row.usage; });
+          }
         }
         setCalculatedAllocationCharges(calculated);
+        setCalculatedAllocationUsages(calculatedUsages);
+        setAllocationUsageSettings(usageSettings);
       });
     return () => { cancelled = true; };
   }, [assetId, billingMonth, subItems, contracts, contractPeriodStartDate, contractReferenceDate, monthlyFixedCharges, currentCalculationMeters, categorySettings, utilitySettings, surcharges, summarySurchargePrices, unitPriceCalculations]);
@@ -1744,7 +1780,7 @@ export function KanameterWorkspacePage({
         const savedRatios = (data?.allocation_ratios ?? carriedRatios ?? {}) as Record<string, unknown>;
         const savedMode = savedRatios._mode === "fraction" ? "fraction" : "multiplier";
         const ratiosOnly = data?.source_reference === allocationRatiosOnlyMarker;
-        setAllocationDraft({ subItemId: selectedSubItem.asset_meter_sub_item_id, amount: data && !ratiosOnly ? String(data.billed_amount) : "", amountSource: data?.amount_source === "import" ? "import" : "manual", sourceReference: ratiosOnly ? null : data?.source_reference ?? null, deductionSubItemId: typeof savedRatios._deduct_sub_item_id === "string" ? savedRatios._deduct_sub_item_id : null, mode: savedMode, ratios: Object.fromEntries(Object.entries(savedRatios).filter(([id]) => !id.startsWith("_")).map(([id, value]) => [id, ratioForAllocationMode(value, savedMode)])) });
+        setAllocationDraft({ subItemId: selectedSubItem.asset_meter_sub_item_id, amount: data && !ratiosOnly ? String(data.billed_amount) : "", usage: savedRatios._source_usage == null ? "" : String(savedRatios._source_usage), allocateUsage: savedRatios._allocate_usage === true, usageDigits: typeof savedRatios._usage_digits === "number" && Number.isInteger(savedRatios._usage_digits) && savedRatios._usage_digits >= 0 && savedRatios._usage_digits <= 4 ? savedRatios._usage_digits : selectedSubItem.aggregation_decimal_digits, usageRoundingMode: savedRatios._usage_rounding_mode === "floor" || savedRatios._usage_rounding_mode === "ceil" ? savedRatios._usage_rounding_mode : "round", amountSource: data?.amount_source === "import" ? "import" : "manual", sourceReference: ratiosOnly ? null : data?.source_reference ?? null, deductionSubItemId: typeof savedRatios._deduct_sub_item_id === "string" ? savedRatios._deduct_sub_item_id : null, mode: savedMode, ratios: Object.fromEntries(Object.entries(savedRatios).filter(([id]) => !id.startsWith("_")).map(([id, value]) => [id, ratioForAllocationMode(value, savedMode)])) });
       }).catch((reason: Error) => { if (!cancelled) setError(reason.message); });
     return () => { cancelled = true; };
   }, [assetId, billingMonth, selectedSubItem?.asset_meter_sub_item_id, selectedSubItem?.calculation_mode]);
@@ -1758,6 +1794,10 @@ export function KanameterWorkspacePage({
       if (reportInvalid) setError("按分元金額の数式を確認してください。");
       return;
     }
+    if (draft.allocateUsage && draft.usage.trim() && evaluateAllocationAmountExpression(draft.usage) == null) {
+      if (reportInvalid) setError("按分元使用量の数式を確認してください。");
+      return;
+    }
     const { error: saveError } = await supabase!.from("meter_reading_month_allocation").upsert({
       asset_id: assetId,
       billing_month: `${billingMonth}-01`,
@@ -1768,6 +1808,10 @@ export function KanameterWorkspacePage({
       allocation_ratios: {
         _mode: draft.mode,
         _deduct_sub_item_id: draft.deductionSubItemId,
+        _allocate_usage: draft.allocateUsage,
+        _source_usage: draft.usage.trim() ? evaluateAllocationAmountExpression(draft.usage) : null,
+        _usage_digits: draft.usageDigits,
+        _usage_rounding_mode: draft.usageRoundingMode,
         ...Object.fromEntries(allocationContracts.map((contract) => [
           contract.lease_contract_unit_id,
           draft.ratios[contract.lease_contract_unit_id] ?? ratioForAllocationMode(null, draft.mode),
@@ -1783,6 +1827,27 @@ export function KanameterWorkspacePage({
     if (!allocationDraft || !selectedSubItem) return;
     const next = { ...allocationDraft, amount: raw.replace(/[,，]/g, ""), amountSource: "manual" as const, sourceReference: null };
     setAllocationDraft(next);
+    const enteredAmount = evaluateAllocationAmountExpression(next.amount);
+    if (enteredAmount != null) {
+      try {
+        const deduction = allocationDeductionAmount(allocationDeductionRows, next.deductionSubItemId, selectedSubItem.tax_mode);
+        const allocation = calculateMonthAllocation(String(netAllocationSourceAmount(enteredAmount, deduction)), allocationContracts.map((contract) => ({ id: contract.lease_contract_unit_id, ratio: next.ratios[contract.lease_contract_unit_id] ?? ratioForAllocationMode(null, next.mode) })), selectedSubItem.tax_mode);
+        setCalculatedAllocationCharges((current) => ({ ...Object.fromEntries(Object.entries(current).filter(([key]) => !key.endsWith(`|${selectedSubItem.asset_meter_sub_item_id}`))), ...Object.fromEntries(allocation.rows.map((row) => [`${row.id}|${selectedSubItem.asset_meter_sub_item_id}`, row.amount])) }));
+      } catch { /* Keep the last valid preview while an expression is being typed. */ }
+    } else if (!next.amount.trim()) {
+      setCalculatedAllocationCharges((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !key.endsWith(`|${selectedSubItem.asset_meter_sub_item_id}`))));
+    }
+    if (allocationAmountTimer.current) clearTimeout(allocationAmountTimer.current);
+    allocationAmountTimer.current = setTimeout(() => void persistAllocationSourceAmount(next, selectedSubItem), 500);
+  };
+  const updateAllocationSourceUsage = (raw: string) => {
+    if (!allocationDraft || !selectedSubItem) return;
+    const next = { ...allocationDraft, usage: raw.replace(/[,，]/g, "") };
+    setAllocationDraft(next);
+    try {
+      const rows = next.allocateUsage && next.usage.trim() ? calculateMonthAllocationUsage(next.usage, allocationContracts.map((contract) => ({ id: contract.lease_contract_unit_id, ratio: next.ratios[contract.lease_contract_unit_id] ?? ratioForAllocationMode(null, next.mode) })), next.usageDigits, next.usageRoundingMode) : [];
+      setCalculatedAllocationUsages((current) => ({ ...Object.fromEntries(Object.entries(current).filter(([key]) => !key.endsWith(`|${selectedSubItem.asset_meter_sub_item_id}`))), ...Object.fromEntries(rows.map((row) => [`${row.id}|${selectedSubItem.asset_meter_sub_item_id}`, row.usage])) }));
+    } catch { /* Keep the last valid preview while an expression is being typed. */ }
     if (allocationAmountTimer.current) clearTimeout(allocationAmountTimer.current);
     allocationAmountTimer.current = setTimeout(() => void persistAllocationSourceAmount(next, selectedSubItem), 500);
   };
@@ -1801,6 +1866,7 @@ export function KanameterWorkspacePage({
         ratio: allocationDraft.ratios[contract.lease_contract_unit_id] ?? ratioForAllocationMode(null, allocationDraft.mode),
       }));
       targets.forEach((target) => allocationRatioValue(target.ratio));
+      if (allocationDraft.allocateUsage && allocationDraft.usage.trim()) calculateMonthAllocationUsage(allocationDraft.usage, targets, allocationDraft.usageDigits, allocationDraft.usageRoundingMode);
       if (allocationDraft.amount.trim()) {
         const billedAmount = evaluateAllocationAmountExpression(allocationDraft.amount);
         if (billedAmount == null) throw new Error("按分元金額の数式を確認してください。");
@@ -1811,12 +1877,18 @@ export function KanameterWorkspacePage({
     setAllocationSaving(true); setError("");
     try {
       const enteredAmount = allocationDraft.amount.trim() ? evaluateAllocationAmountExpression(allocationDraft.amount) : null;
-      const { error: saveError } = await supabase!.from("meter_reading_month_allocation").upsert({ asset_id: assetId, billing_month: `${billingMonth}-01`, asset_meter_sub_item_id: selectedSubItem.asset_meter_sub_item_id, billed_amount: enteredAmount ?? 0, amount_source: allocationDraft.amountSource, source_reference: enteredAmount == null ? allocationRatiosOnlyMarker : allocationDraft.sourceReference, allocation_ratios: { _mode: allocationDraft.mode, _deduct_sub_item_id: allocationDraft.deductionSubItemId, ...Object.fromEntries(allocationContracts.map((contract) => [contract.lease_contract_unit_id, allocationDraft.ratios[contract.lease_contract_unit_id] ?? ratioForAllocationMode(null, allocationDraft.mode)])) } }, { onConflict: "asset_id,billing_month,asset_meter_sub_item_id" });
+      const { error: saveError } = await supabase!.from("meter_reading_month_allocation").upsert({ asset_id: assetId, billing_month: `${billingMonth}-01`, asset_meter_sub_item_id: selectedSubItem.asset_meter_sub_item_id, billed_amount: enteredAmount ?? 0, amount_source: allocationDraft.amountSource, source_reference: enteredAmount == null ? allocationRatiosOnlyMarker : allocationDraft.sourceReference, allocation_ratios: { _mode: allocationDraft.mode, _deduct_sub_item_id: allocationDraft.deductionSubItemId, _allocate_usage: allocationDraft.allocateUsage, _source_usage: allocationDraft.usage.trim() ? evaluateAllocationAmountExpression(allocationDraft.usage) : null, _usage_digits: allocationDraft.usageDigits, _usage_rounding_mode: allocationDraft.usageRoundingMode, ...Object.fromEntries(allocationContracts.map((contract) => [contract.lease_contract_unit_id, allocationDraft.ratios[contract.lease_contract_unit_id] ?? ratioForAllocationMode(null, allocationDraft.mode)])) } }, { onConflict: "asset_id,billing_month,asset_meter_sub_item_id" });
       if (saveError) throw saveError;
       setCalculatedAllocationCharges((current) => ({
         ...Object.fromEntries(Object.entries(current).filter(([key]) => !key.endsWith(`|${selectedSubItem.asset_meter_sub_item_id}`))),
         ...(allocation ? Object.fromEntries(allocation.rows.map((row) => [`${row.id}|${selectedSubItem.asset_meter_sub_item_id}`, row.amount])) : {}),
       }));
+      setCalculatedAllocationUsages((current) => ({
+        ...Object.fromEntries(Object.entries(current).filter(([key]) => !key.endsWith(`|${selectedSubItem.asset_meter_sub_item_id}`))),
+        ...(allocationDraft.allocateUsage && allocationDraft.usage.trim() ? Object.fromEntries(calculateMonthAllocationUsage(allocationDraft.usage, allocationContracts.map((contract) => ({ id: contract.lease_contract_unit_id, ratio: allocationDraft.ratios[contract.lease_contract_unit_id] ?? ratioForAllocationMode(null, allocationDraft.mode) })), allocationDraft.usageDigits, allocationDraft.usageRoundingMode).map((row) => [`${row.id}|${selectedSubItem.asset_meter_sub_item_id}`, row.usage])) : {}),
+      }));
+      setAllocationUsageSettings((current) => ({ ...current, [selectedSubItem.asset_meter_sub_item_id]: { digits: allocationDraft.usageDigits, mode: allocationDraft.usageRoundingMode } }));
+      if (allocationAmountTimer.current) clearTimeout(allocationAmountTimer.current);
       setAllocationModalOpen(false); setStatus((current) => current ?? "draft"); setNotice("乗率を保存しました。按分額は按分元金額から自動計算されます。");
     } catch (reason) { setError((reason as Error).message); }
     finally { setAllocationSaving(false); }
@@ -1854,6 +1926,14 @@ export function KanameterWorkspacePage({
       })), selectedSubItem.tax_mode);
     } catch { return null; }
   })();
+  const allocationUsagePreview = (() => {
+    if (!selectedSubItem || !allocationDraft?.allocateUsage || !allocationDraft.usage.trim()) return null;
+    try { return calculateMonthAllocationUsage(allocationDraft.usage, allocationContracts.map((contract) => ({ id: contract.lease_contract_unit_id, ratio: allocationDraft.ratios[contract.lease_contract_unit_id] ?? ratioForAllocationMode(null, allocationDraft.mode) })), allocationDraft.usageDigits, allocationDraft.usageRoundingMode); }
+    catch { return null; }
+  })();
+  const displayedAllocationUsages = selectedSubItem?.calculation_mode === "allocated_amount"
+    ? { ...Object.fromEntries(Object.entries(calculatedAllocationUsages).filter(([key]) => !key.endsWith(`|${selectedSubItem.asset_meter_sub_item_id}`))), ...(allocationUsagePreview ? Object.fromEntries(allocationUsagePreview.map((row) => [`${row.id}|${selectedSubItem.asset_meter_sub_item_id}`, row.usage])) : {}) }
+    : calculatedAllocationUsages;
   const effectiveMonthlyFixedCharges = {
     ...Object.fromEntries(Object.entries(monthlyFixedCharges).filter(([key]) =>
       !subItems.some((item) => item.calculation_mode === "allocated_amount" && key.endsWith(`|${item.asset_meter_sub_item_id}`)),
@@ -2221,7 +2301,7 @@ export function KanameterWorkspacePage({
         {loading ? (
           <div className="loading">共通DBから読み込んでいます…</div>
         ) : mainTab === "hotelAllocation" ? (
-          <HotelUtilityAllocation assets={assets} initialMonth={billingMonth} initialBuilding={hotelAllocationBuilding ?? 'kobe'} initialUtility={hotelAllocationBuilding === 'osaka' ? activeCategory ?? 'electric' : activeCategory === 'water' && hotelAllocationBuilding === 'fukushima' ? 'water' : 'electric'} onOpenMetering={(targetAssetId, targetMonth, category) => {
+          <HotelUtilityAllocation assets={assets} initialMonth={billingMonth} initialBuilding={hotelAllocationBuilding ?? 'kobe'} initialUtility={hotelAllocationBuilding === 'osaka' ? activeCategory ?? 'electric' : activeCategory === 'water' && hotelAllocationBuilding === 'fukushima' ? 'water' : 'electric'} onMonthChange={setBillingMonth} onOpenMetering={(targetAssetId, targetMonth, category) => {
             setAssetId(targetAssetId);
             setBillingMonth(targetMonth);
             setMainTab(category);
@@ -2243,6 +2323,8 @@ export function KanameterWorkspacePage({
             // 基本料画面と同じ按分計算済みの税抜金額を集計にも渡す。
             // 保存済みの旧按分額を直接参照すると、税込6,612円などが再表示されてしまう。
             monthlyFixedCharges={billableMonthlyFixedCharges}
+            allocatedUsages={displayedAllocationUsages}
+            allocatedUsageSettings={allocationUsageSettings}
             columnStorageUserId={profile.user_id}
           />
         ) : mainTab === "buildingSettings" ? (
@@ -2325,7 +2407,7 @@ export function KanameterWorkspacePage({
               </div>
               {selectedSubItem?.sub_item_kind === "custom" && (
                 <div className="sub-navigation-actions">
-                  {selectedSubItem.calculation_mode === "allocated_amount" && <><label className="allocation-source-amount">按分元金額（{selectedSubItem.tax_mode === "inclusive" ? "税込" : "税抜"}）<input type="text" inputMode="decimal" value={formatAllocationAmountInput(allocationDraft?.amount ?? "")} disabled={!allocationDraft || status === "confirmed"} placeholder="例：100,000＋25,000" onChange={(event) => updateAllocationSourceAmount(event.target.value)} onBlur={flushAllocationSourceAmount} onKeyDown={(event) => { if (event.key !== "Enter") return; event.preventDefault(); const amount = evaluateAllocationAmountExpression(allocationDraft?.amount ?? ""); if (amount == null) { setError("按分元金額の数式を確認してください。"); return; } setAllocationDraft((current) => current && { ...current, amount: String(amount) }); flushAllocationSourceAmount(); event.currentTarget.blur(); }} /></label><button type="button" className="unit-price-calculator-link" disabled={!allocationDraft} onClick={() => setAllocationModalOpen(true)}>按分額計算</button></>}
+                  {selectedSubItem.calculation_mode === "allocated_amount" && <><label className="allocation-source-amount">按分元金額（{selectedSubItem.tax_mode === "inclusive" ? "税込" : "税抜"}）<input type="text" inputMode="decimal" value={formatAllocationAmountInput(allocationDraft?.amount ?? "")} disabled={!allocationDraft || status === "confirmed"} placeholder="例：100,000＋25,000" onChange={(event) => updateAllocationSourceAmount(event.target.value)} onBlur={flushAllocationSourceAmount} onKeyDown={(event) => { if (event.key !== "Enter") return; event.preventDefault(); const amount = evaluateAllocationAmountExpression(allocationDraft?.amount ?? ""); if (amount == null) { setError("按分元金額の数式を確認してください。"); return; } updateAllocationSourceAmount(String(amount)); event.currentTarget.blur(); }} /></label>{allocationDraft?.allocateUsage && <label className="allocation-source-amount">按分元使用量（{categorySettings.find((row) => row.category === selectedSubItem.category)?.usage_unit ?? "使用量"}）<input type="text" inputMode="decimal" value={formatAllocationAmountInput(allocationDraft.usage)} disabled={status === "confirmed"} placeholder="例：10,000" onChange={(event) => updateAllocationSourceUsage(event.target.value)} onBlur={flushAllocationSourceAmount} /></label>}<button type="button" className="unit-price-calculator-link" disabled={!allocationDraft} onClick={() => setAllocationModalOpen(true)}>按分額計算</button></>}
                   {!meterSettingsItemId && !selectedSubItem.is_monthly_fixed && hasVariablePriceContract && (
                     <button type="button" className="unit-price-calculator-link" onClick={() => setUnitPriceCalculatorOpen(true)}>
                       単価計算
@@ -2398,6 +2480,9 @@ export function KanameterWorkspacePage({
                     monthlyFixedItems={selectedSubItem.calculation_mode === "allocated_amount" ? [selectedSubItem] : groupedFixedItems}
                     monthlyFixedCharges={displayedMonthlyFixedCharges}
                     displayedFixedCharges={billableMonthlyFixedCharges}
+                    allocatedUsages={displayedAllocationUsages}
+                    showAllocatedUsage={allocationDraft?.allocateUsage ?? false}
+                    allocatedUsageDigits={allocationDraft?.usageDigits ?? selectedSubItem.aggregation_decimal_digits}
                     annualFixedMonths={annualFixedMonths}
                     confirmed={status === "confirmed"}
                     onMonthlyFixedChange={(contractId, tenantId, leaseContractUnitId, subItemId, amount, annualBillingMonth) => {
@@ -2605,11 +2690,14 @@ export function KanameterWorkspacePage({
             <p><strong>差引後の按分元金額：{allocationPreview ? formatYen(allocationPreview.billedAmount) : "未入力"}</strong></p>
           </div>
           <label className="allocation-global-mode">配賦方法 <select value={allocationDraft.mode} onChange={(event) => setAllocationDraft((current) => current && { ...current, mode: event.target.value as MonthAllocationMode, ratios: Object.fromEntries(Object.entries(current.ratios).map(([id, ratio]) => [id, ratioForAllocationMode(ratio, event.target.value as MonthAllocationMode)])) })}><option value="multiplier">乗率</option><option value="fraction">割合</option></select></label>
-          <table className="workspace-data-table"><thead><tr><th>テナント・区画</th><th>{allocationDraft.mode === "fraction" ? "割合（分子／分母）" : "乗率"}</th><th>按分額</th></tr></thead><tbody>{allocationContracts.map((contract) => {
+          <label className="allocation-global-mode"><input type="checkbox" checked={allocationDraft.allocateUsage} onChange={(event) => setAllocationDraft((current) => current && { ...current, allocateUsage: event.target.checked })} />使用量も按分して計算</label>
+          {allocationDraft.allocateUsage && <label className="allocation-source-amount">按分元使用量（{categorySettings.find((row) => row.category === selectedSubItem.category)?.usage_unit ?? "使用量"}）<input type="text" inputMode="decimal" value={formatAllocationAmountInput(allocationDraft.usage)} placeholder="例：10,000" onChange={(event) => setAllocationDraft((current) => current && { ...current, usage: event.target.value.replace(/[,，]/g, "") })} /></label>}
+          {allocationDraft.allocateUsage && <div className="calculator-rounding-settings"><label>使用量の小数桁数<select value={allocationDraft.usageDigits} onChange={(event) => setAllocationDraft((current) => current && { ...current, usageDigits: Number(event.target.value) })}>{[0, 1, 2, 3, 4].map((digits) => <option key={digits} value={digits}>小数第{digits}位まで</option>)}</select></label><label>端数処理<select value={allocationDraft.usageRoundingMode} onChange={(event) => setAllocationDraft((current) => current && { ...current, usageRoundingMode: event.target.value as "floor" | "round" | "ceil" })}><option value="ceil">切り上げ</option><option value="round">四捨五入</option><option value="floor">切り捨て</option></select></label></div>}
+          <table className="workspace-data-table"><thead><tr><th>テナント・区画</th><th>{allocationDraft.mode === "fraction" ? "割合（分子／分母）" : "乗率"}</th>{allocationDraft.allocateUsage && <th>使用量</th>}<th>按分額</th></tr></thead><tbody>{allocationContracts.map((contract) => {
             const id = contract.lease_contract_unit_id;
             const ratio = allocationDraft.ratios[id] ?? ratioForAllocationMode(null, allocationDraft.mode);
             const update = (next: MonthAllocationRatio) => setAllocationDraft((current) => current && { ...current, ratios: { ...current.ratios, [id]: next } });
-            return <tr key={id}><td>{contract.contract?.tenant?.tenant_name} / {contract.unit?.unit_name || contract.unit?.unit_code}</td><td>{ratio.mode === "multiplier" ? <input aria-label={`${contract.unit?.unit_name || contract.unit?.unit_code}の乗率`} type="number" min="0" step="any" value={ratio.value} onChange={(event) => update({ ...ratio, value: event.target.value })} /> : <span className="allocation-fraction"><input aria-label={`${contract.unit?.unit_name || contract.unit?.unit_code}の分子`} type="number" min="0" step="any" value={ratio.numerator} onChange={(event) => update({ ...ratio, numerator: event.target.value })} /> / <input aria-label={`${contract.unit?.unit_name || contract.unit?.unit_code}の分母`} type="number" min="0" step="any" value={ratio.denominator} onChange={(event) => update({ ...ratio, denominator: event.target.value })} /></span>}</td><td>{previewAllocationAmount(ratio)}</td></tr>;
+            return <tr key={id}><td>{contract.contract?.tenant?.tenant_name} / {contract.unit?.unit_name || contract.unit?.unit_code}</td><td>{ratio.mode === "multiplier" ? <input aria-label={`${contract.unit?.unit_name || contract.unit?.unit_code}の乗率`} type="number" min="0" step="any" value={ratio.value} onChange={(event) => update({ ...ratio, value: event.target.value })} /> : <span className="allocation-fraction"><input aria-label={`${contract.unit?.unit_name || contract.unit?.unit_code}の分子`} type="number" min="0" step="any" value={ratio.numerator} onChange={(event) => update({ ...ratio, numerator: event.target.value })} /> / <input aria-label={`${contract.unit?.unit_name || contract.unit?.unit_code}の分母`} type="number" min="0" step="any" value={ratio.denominator} onChange={(event) => update({ ...ratio, denominator: event.target.value })} /></span>}</td>{allocationDraft.allocateUsage && <td>{allocationUsagePreview ? formatUsage(allocationUsagePreview.find((row) => row.id === id)?.usage ?? 0, allocationDraft.usageDigits) : "—"}</td>}<td>{previewAllocationAmount(ratio)}</td></tr>;
           })}</tbody></table>
           <p>{selectedSubItem.tax_mode === "inclusive" ? "税込の按分元金額に乗率または割合を掛け、1.1で割り戻した税抜金額を1円未満切り上げで計算します。" : "乗率は「按分元金額 × 数値」、割合は「按分元金額 × 分子 ÷ 分母」で計算し、1円未満を切り上げます。"}合計に制限はありません。</p>
           <footer><button type="button" className="primary" disabled={allocationSaving || status === "confirmed"} onClick={() => void saveAmountAllocation()}>{allocationSaving ? "保存中…" : "乗率を保存"}</button></footer>
@@ -2980,6 +3068,8 @@ function SummaryView({
   surchargePrices,
   unitPriceCalculations,
   monthlyFixedCharges,
+  allocatedUsages,
+  allocatedUsageSettings,
   columnStorageUserId,
 }: {
   assetId: string;
@@ -2993,6 +3083,8 @@ function SummaryView({
   surchargePrices: Record<string, number>;
   unitPriceCalculations: Record<string, MeterUnitPriceCalculation>;
   monthlyFixedCharges: Record<string, number>;
+  allocatedUsages: Record<string, number>;
+  allocatedUsageSettings: Record<string, { digits: number; mode: "floor" | "round" | "ceil" }>;
   columnStorageUserId: string;
 }) {
   const categoryColumns = categories.map((category) => {
@@ -3022,6 +3114,8 @@ function SummaryView({
     unitPriceCalculations,
     billingLineItems: [],
     monthlyFixedCharges,
+    allocatedUsages,
+    allocatedUsageSettings,
     billingMonth,
   });
   const summaryRows = billingGroupIds.map((billingGroupId) => {
@@ -4418,6 +4512,9 @@ function BasicChargeTable({
   showBasicCharge,
   monthlyFixedItems,
   monthlyFixedCharges,
+  allocatedUsages,
+  showAllocatedUsage,
+  allocatedUsageDigits,
   displayedFixedCharges,
   annualFixedMonths,
   confirmed,
@@ -4428,6 +4525,9 @@ function BasicChargeTable({
   showBasicCharge: boolean;
   monthlyFixedItems: MeterSubItem[];
   monthlyFixedCharges: Record<string, number>;
+  allocatedUsages: Record<string, number>;
+  showAllocatedUsage: boolean;
+  allocatedUsageDigits: number;
   displayedFixedCharges: Record<string, number>;
   annualFixedMonths: Record<string, number>;
   confirmed: boolean;
@@ -4468,6 +4568,8 @@ function BasicChargeTable({
     monthlyFixedCharges[`${contract.lease_contract_unit_id}|${item.asset_meter_sub_item_id}`];
   const displayedFixedAmountFor = (contract: ContractUnit, item: MeterSubItem) =>
     displayedFixedCharges[`${contract.lease_contract_unit_id}|${item.asset_meter_sub_item_id}`] ?? 0;
+  const allocatedUsageFor = (contract: ContractUnit, item: MeterSubItem) =>
+    allocatedUsages[`${contract.lease_contract_unit_id}|${item.asset_meter_sub_item_id}`] ?? 0;
   const tenantDisplayedFixedAmountFor = (contract: ContractUnit, item: MeterSubItem) =>
     tenantContractsFor(contract).reduce((sum, row) => sum + displayedFixedAmountFor(row, item), 0);
   const configurableFixedItems = monthlyFixedItems.filter((item) => item.calculation_mode === "fixed" || item.calculation_mode === "annual_fixed");
@@ -4515,7 +4617,7 @@ function BasicChargeTable({
     "階数",
     "区画",
     ...(showBasicCharge ? ["基本料（区画ごと）", "基本料（テナント合計）"] : []),
-    ...monthlyFixedItems.flatMap((item) => [`${item.sub_item_name}（区画ごと）`, `${item.sub_item_name}（テナント合計）`]),
+    ...monthlyFixedItems.flatMap((item) => item.calculation_mode === "allocated_amount" && showAllocatedUsage ? [`${item.sub_item_name} 使用量`, `${item.sub_item_name}（区画ごと）`, `${item.sub_item_name}（テナント合計）`] : [`${item.sub_item_name}（区画ごと）`, `${item.sub_item_name}（テナント合計）`]),
   ];
 
   return (
@@ -4532,8 +4634,8 @@ function BasicChargeTable({
       groupedHeaders={{
         leadingCount: 3,
         groups: [...(showBasicCharge ? ["基本料"] : []), ...monthlyFixedItems.map((item) => item.sub_item_name)],
-        spans: [...(showBasicCharge ? [2] : []), ...monthlyFixedItems.map(() => 2)],
-        subheaders: [...(showBasicCharge ? ["区画ごと", "テナント合計"] : []), ...monthlyFixedItems.flatMap(() => ["区画ごと（税抜）", "テナント合計（税抜）"])],
+        spans: [...(showBasicCharge ? [2] : []), ...monthlyFixedItems.map((item) => item.calculation_mode === "allocated_amount" && showAllocatedUsage ? 3 : 2)],
+        subheaders: [...(showBasicCharge ? ["区画ごと", "テナント合計"] : []), ...monthlyFixedItems.flatMap((item) => item.calculation_mode === "allocated_amount" && showAllocatedUsage ? ["使用量", "区画ごと（税抜）", "テナント合計（税抜）"] : ["区画ごと（税抜）", "テナント合計（税抜）"])],
       }}
       rows={eligibleContracts.map((contract, index) => {
         const firstInTenant = index === 0 || tenantKey(eligibleContracts[index - 1]) !== tenantKey(contract);
@@ -4569,6 +4671,7 @@ function BasicChargeTable({
               : skippedTableCell(),
           ] : []),
           ...monthlyFixedItems.flatMap((item) => [
+            ...(item.calculation_mode === "allocated_amount" && showAllocatedUsage ? [formatUsage(allocatedUsageFor(contract, item), allocatedUsageDigits)] : []),
             formatYen(displayedFixedAmountFor(contract, item)),
             firstInTenant
               ? mergedTableCell(formatYen(tenantDisplayedFixedAmountFor(contract, item)), tenantRowSpan)
@@ -4584,7 +4687,7 @@ function BasicChargeTable({
         ] : []),
         ...monthlyFixedItems.flatMap((item) => {
           const total = formatYen(eligibleContracts.reduce((sum, contract) => sum + displayedFixedAmountFor(contract, item), 0));
-          return [total, total];
+          return item.calculation_mode === "allocated_amount" && showAllocatedUsage ? [formatUsage(eligibleContracts.reduce((sum, contract) => sum + allocatedUsageFor(contract, item), 0), allocatedUsageDigits), total, total] : [total, total];
         }),
       ]}
     />
@@ -5620,6 +5723,21 @@ function SurchargeWorkspace({
   const [hotelSpecialResults, setHotelSpecialResults] = useState<HotelAllocationSpecialResult[]>([]);
   const [hotelSpecialLoaded, setHotelSpecialLoaded] = useState(!hotelBuilding);
   const [hotelSpecialError, setHotelSpecialError] = useState("");
+  const [hotelDbSettings, setHotelDbSettings] = useState<SavedHotelAllocationSettings | null>(null);
+  const [hotelDbDraft, setHotelDbDraft] = useState<Record<string, string> | null>(null);
+  const [hotelDbLoaded, setHotelDbLoaded] = useState(!hotelBuilding);
+  useEffect(() => {
+    if (!hotelBuilding) { setHotelDbLoaded(true); return; }
+    let active = true;
+    setHotelDbLoaded(false);
+    void waitForHotelAllocationWrites(assetId, 'electric', billingMonth).then(() => Promise.all([
+      loadHotelAllocationSettings(supabase!, assetId, 'electric'),
+      loadHotelAllocationDraft(supabase!, assetId, 'electric', billingMonth),
+    ])).then(([settings, draft]) => {
+      if (active) { setHotelDbSettings(settings); setHotelDbDraft(draft); setHotelDbLoaded(true); }
+    }).catch(() => { if (active) { setHotelDbSettings(null); setHotelDbDraft(null); setHotelDbLoaded(true); } });
+    return () => { active = false; };
+  }, [assetId, billingMonth, hotelBuilding]);
   useEffect(() => {
     if (!hotelBuilding) { setHotelSpecialResults([]); setHotelSpecialLoaded(true); return; }
     let active = true;
@@ -5834,18 +5952,34 @@ function SurchargeWorkspace({
     ? recoveryAmounts.inclusive
     : Math.round(recoveryAmountExcludingTax * (1 + DEFAULT_CONSUMPTION_TAX_RATE));
   const hotelAllocation = (() => {
-    if (!hotelBuilding || !hotelSpecialLoaded || hotelSpecialError) return null;
+    if (!hotelBuilding || !hotelDbLoaded) return null;
     try {
       const draft = JSON.parse(localStorage.getItem('kanameter-hotel-allocation-draft') ?? '{}') as Record<string, string>;
+      if (hotelDbDraft) {
+        const prefix = `${hotelBuilding}:electric:${billingMonth}:`;
+        for (const field of ['periodStart', 'periodEnd', 'totalUsage', 'amount', 'previousHotelUsage']) delete draft[`${prefix}${field}`];
+        for (const [field, value] of Object.entries(hotelDbDraft)) draft[`${prefix}${field}`] = String(value);
+      }
+      const settings = hotelDbSettings?.settings as { method?: string; items?: OsakaElectricAllocationItem[]; remainderDestination?: 'hotel' | 'building' } | undefined ?? (hotelBuilding === 'osaka'
+        ? JSON.parse(localStorage.getItem('kanameter-osaka-electric-allocation-settings') ?? 'null') as { method?: string; items?: OsakaElectricAllocationItem[]; remainderDestination?: 'hotel' | 'building' } | null
+        : (JSON.parse(localStorage.getItem('kanameter-hotel-allocation-settings') ?? '{}') as Record<string, { method?: string; items?: OsakaElectricAllocationItem[]; remainderDestination?: 'hotel' | 'building' }>)[`${hotelBuilding}:electric`]);
+      if (settings?.method === 'percentage') {
+        const meterValues = osakaElectricMeterValues(meters, subItems, contracts, utilitySettings, Object.values(unitPriceCalculations), billingMonth);
+        return calculateOsakaElectricPercentageAllocation(billingMonth, draft, settings.items ?? [], meterValues, settings.remainderDestination ?? 'hotel', hotelBuilding, 'electric');
+      }
+      if (!hotelSpecialLoaded || hotelSpecialError) return null;
       const groups = JSON.parse(localStorage.getItem('kanameter-hotel-allocation-meters') ?? '{}') as Record<string, HotelAllocationMeterGroup>;
-      return calculateHotelAllocation(hotelBuilding, 'electric', billingMonth, draft, groups[`${hotelBuilding}:electric`], meters, hotelSpecialResults);
+      const group = hotelDbSettings?.meter_group && Array.isArray(hotelDbSettings.meter_group.hotel)
+        ? hotelDbSettings.meter_group as HotelAllocationMeterGroup : groups[`${hotelBuilding}:electric`];
+      return calculateHotelAllocation(hotelBuilding, 'electric', billingMonth, draft, group, meters, hotelSpecialResults);
     } catch { return null; }
   })();
   const purchaseInvoiceValue = purchaseInvoice.trim() === "" ? null : Number(purchaseInvoice);
+  const hotelAmountIncludingTax = hotelAllocation ? Math.round(hotelAllocation.hotelAmount) : 0;
   const recoveryShortfall = purchaseInvoiceValue == null || !Number.isFinite(purchaseInvoiceValue) || (hotelBuilding && !hotelAllocation)
     ? null
-    : purchaseInvoiceValue - recoveryAmountIncludingTax - (hotelAllocation?.hotelAmount ?? 0)
-      + Math.round(carriedShortfallExclusive * (1 + DEFAULT_CONSUMPTION_TAX_RATE));
+    : Math.max(0, purchaseInvoiceValue - recoveryAmountIncludingTax - hotelAmountIncludingTax
+      + Math.round(carriedShortfallExclusive * (1 + DEFAULT_CONSUMPTION_TAX_RATE)));
   const surchargeDenominatorUsage = recoveryUsage + (hotelAllocation?.hotelUsage ?? 0);
   const tenantUnitPriceIncludingTax = recoveryShortfall == null || surchargeDenominatorUsage === 0
     ? null
@@ -5982,7 +6116,7 @@ function SurchargeWorkspace({
         </dl>
         {hotelBuilding && <><h3>＜ホテル使用分＞</h3><dl>
           <div><dt>使用量</dt><dd>{hotelAllocation ? `${formatUsage(hotelAllocation.hotelUsage, 0)} ${unit}` : "—"}</dd></div>
-          <div><dt>金額（税込）</dt><dd>{hotelAllocation ? formatYen(hotelAllocation.hotelAmount) : "—"}</dd></div>
+          <div><dt>金額（税込）</dt><dd>{hotelAllocation ? formatYen(hotelAmountIncludingTax) : "—"}</dd></div>
         </dl>{!hotelAllocation && <p className="surcharge-hotel-note">{hotelSpecialError || "この請求月の按分画面でホテル使用分を入力・設定してください。"}</p>}</>}
         <dl className="surcharge-result-list">
           <div><dt>回収不足分（税込）</dt><dd>{recoveryShortfall == null ? "—" : formatYen(recoveryShortfall)}</dd></div>
