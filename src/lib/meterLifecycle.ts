@@ -1,6 +1,12 @@
 export type MeterPeriod = { start: string; end: string };
 export type AdvancePeriod = { regularEnd: string; advanceEnd: string } | null;
 
+export function subtractMeterValues(left: number, right: number): number {
+  const decimals = (value: number) => String(value).split('.')[1]?.length ?? 0;
+  const scale = 10 ** Math.min(9, Math.max(decimals(left), decimals(right)));
+  return (Math.round(left * scale) - Math.round(right * scale)) / scale;
+}
+
 const nextDay = (date: string) => new Date(Date.parse(`${date}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
 
 export function effectiveMeterPeriod(period: MeterPeriod, advance: AdvancePeriod, previousAdvanceEnd: string | null): MeterPeriod {
@@ -26,6 +32,11 @@ export function advanceEligible(periodEnd: string, terminationDate: string) {
 }
 
 import type { MeterReadingRow } from '../types';
+
+export function isAdvanceDisplayMeter(meter: MeterReadingRow) {
+  return meter.advanceBilling != null && meter.turnoverPart?.start != null
+    && meter.turnoverPart.start > meter.advanceBilling.regularEnd;
+}
 
 export function splitAdvanceMeter(meter: MeterReadingRow, period?: MeterPeriod): { regular: MeterReadingRow; advance: MeterReadingRow | null } {
   const advance = meter.advanceBilling;
@@ -59,9 +70,9 @@ export function splitAdvanceMeter(meter: MeterReadingRow, period?: MeterPeriod):
   const after = readingMode
     ? exchange && exchange.date > advance.regularEnd
       ? exchangedReadingsReady && meter.entry.current_reading != null
-        ? Number(removed) - Number(boundary.reading) + Number(meter.entry.current_reading) - Number(installed) : null
-      : meter.entry.current_reading == null ? null : Number(meter.entry.current_reading) - Number(boundary.reading)
-    : meter.entry.usage_amount == null || boundary.usage == null ? null : Number(meter.entry.usage_amount) - Number(boundary.usage);
+        ? subtractMeterValues(Number(removed), Number(boundary.reading)) + subtractMeterValues(Number(meter.entry.current_reading), Number(installed)) : null
+      : meter.entry.current_reading == null ? null : subtractMeterValues(Number(meter.entry.current_reading), Number(boundary.reading))
+    : meter.entry.usage_amount == null || boundary.usage == null ? null : subtractMeterValues(Number(meter.entry.usage_amount), Number(boundary.usage));
   return {
     regular: { ...regular, entry: { ...meter.entry, current_reading: readingMode ? boundary.reading : null, usage_amount: before } },
     advance: after == null ? null : { ...regular, previousAdvanceEnd: null, turnoverBreaks: [],

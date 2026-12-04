@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { advanceEligible, effectiveMeterPeriod, exchangeUsage, splitAdvanceMeter } from './meterLifecycle.ts';
+import { advanceEligible, effectiveMeterPeriod, exchangeUsage, isAdvanceDisplayMeter, splitAdvanceMeter, subtractMeterValues } from './meterLifecycle.ts';
 import { splitMeterReading } from './turnoverMeterSplit.ts';
 import { withPreviousTenantAdvanceEnds } from './tenantAdvancePeriod.ts';
 
@@ -26,6 +26,27 @@ test('前倒ししたメーター使用量を通常分と独立させる', () =>
   assert.equal(parts.regular.entry.usage_amount, 45);
   assert.equal(parts.advance.entry.usage_amount, 15);
   assert.deepEqual(parts.regular.turnoverBreaks, []);
+});
+
+test('前倒し使用量の差分は入力した小数桁で表す', () => {
+  assert.equal(subtractMeterValues(133, 41.66), 91.34);
+  assert.equal(subtractMeterValues(0.3, 0.2), 0.1);
+  const parts = splitAdvanceMeter({
+    advanceBilling: { regularEnd: '2026-11-24', advanceEnd: '2026-11-30' },
+    turnoverBreaks: [{ date: '2026-11-24', reading: null, usage: 41.66 }],
+    entry: { previous_reading: null, current_reading: null, usage_amount: 133 },
+  });
+  assert.equal(parts.advance.entry.usage_amount, 91.34);
+});
+
+test('交換前後のメーターも前倒し期間の行だけを下の表へ分ける', () => {
+  const advanceBilling = { regularEnd: '2026-11-24', advanceEnd: '2026-11-30' };
+  const rows = [
+    { advanceBilling, turnoverPart: { start: '2026-10-22', end: '2026-10-31' }, exchangePart: { side: 'old' } },
+    { advanceBilling, turnoverPart: { start: '2026-11-01', end: '2026-11-24' }, exchangePart: { side: 'new' } },
+    { advanceBilling, turnoverPart: { start: '2026-11-25', end: '2026-11-30' }, exchangePart: { side: 'new' } },
+  ];
+  assert.deepEqual(rows.map(isAdvanceDisplayMeter), [false, false, true]);
 });
 
 test('交換後の新指針と旧指針を直接引かずに前倒し分を分割する', () => {

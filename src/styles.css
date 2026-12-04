@@ -2173,6 +2173,8 @@ td ul {
 .advance-billing-toggle input { margin: 0; }
 .advance-summary-section { margin-top: 22px; padding-top: 18px; border-top: 2px solid #ad7420; }
 .advance-summary-section h3 { margin: 0 0 12px; color: #8e5312; font-size: 16px; }
+.advance-meter-section { margin-top: 22px; padding-top: 18px; border-top: 2px solid #ad7420; }
+.advance-meter-section h3 { margin: 0 0 12px; color: #8e5312; font-size: 16px; }
 .advance-summary-table { width: 100%; border-collapse: collapse; }
 .advance-summary-table th, .advance-summary-table td { padding: 9px 12px; border-bottom: 1px solid #e6dfcf; }
 .advance-summary-table th { background: #fff3d7; text-align: left; }

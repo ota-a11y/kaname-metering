@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type ThHTMLAttributes } from "react";
+import { Component, Fragment, useEffect, useLayoutEffect, useRef, useState, type ErrorInfo, type KeyboardEvent, type PointerEvent, type ReactNode, type ThHTMLAttributes } from "react";
 import {
   assignMeterUnit,
   assignMeterUnits,
@@ -68,15 +68,15 @@ import { loadHotelAllocationDraft, loadHotelAllocationSettings, waitForHotelAllo
 import { SpecialCalculations } from './SpecialCalculations';
 import { HotelUtilityAllocation } from './HotelUtilityAllocation';
 import { calculateHotelAllocation, calculateOsakaElectricPercentageAllocation, osakaElectricMeterValues, type HotelAllocationBuilding, type HotelAllocationMeterGroup, type HotelAllocationSpecialResult, type OsakaElectricAllocationItem } from '../lib/hotelAllocation';
-import { surchargeAssignmentIncluded } from '../lib/surchargeAssignment';
 import { includesSurchargeBilling, includesSurchargeDenominator, type SurchargeExclusionMode } from '../lib/surchargeExclusion';
 import { allocationRatioValue, calculateMonthAllocation, calculateMonthAllocationUsage, evaluateAllocationAmountExpression, formatAllocationAmountInput, ratioForAllocationMode, type MonthAllocationMode, type MonthAllocationRatio } from "../lib/monthAllocation";
 import { contractBasicChargeAmount, isBasicChargeBillable, prorateUtilityFixedAmount } from "../lib/basicCharge";
 import { annualFixedChargeActive } from "../lib/annualFixedCharge";
 import { surchargeAdjustmentShortfallExclusive } from "../lib/surchargeAdjustment";
 import { splitMeterReading, turnoverBoundary, validateReadingBreaksAcrossExchange } from "../lib/turnoverMeterSplit";
-import { advanceEligible, effectiveMeterPeriod as resolveMeterPeriod, splitAdvanceMeter } from "../lib/meterLifecycle";
+import { advanceEligible, effectiveMeterPeriod as resolveMeterPeriod, isAdvanceDisplayMeter, splitAdvanceMeter, subtractMeterValues } from "../lib/meterLifecycle";
 import { withPreviousTenantAdvanceEnds } from "../lib/tenantAdvancePeriod";
+import { surchargeConfirmedUsage } from "../lib/surchargeConfirmedUsage";
 import { contractsForBillingPeriod } from "../lib/billingPeriodContracts";
 import { contractOccupancyDates, contractOccupiesUnitAt, turnoverOwnerForDate } from "../lib/turnoverContract";
 import { settlementBillingGroupKey, settlementConfirmedGroupKey } from '../lib/settlementBilling';
@@ -256,6 +256,7 @@ function buildConfirmedMeterAmounts({
   turnoverPeriod,
   chargePeriods,
   enforceSettlementAttribution = false,
+  draftWarnings,
 }: {
   contracts: ContractUnit[];
   meters: MeterReadingRow[];
@@ -274,6 +275,7 @@ function buildConfirmedMeterAmounts({
   turnoverPeriod?: { start: string; end: string };
   chargePeriods?: Record<string, { start: string; end: string }>;
   enforceSettlementAttribution?: boolean;
+  draftWarnings?: string[];
 }): ConfirmedMeterAmount[] {
   const splitPeriod = turnoverPeriod ?? {
     start: `${billingMonth}-01`,
@@ -445,9 +447,16 @@ function buildConfirmedMeterAmounts({
                 ? meter.entry?.current_reading ?? null
                 : meter.entry?.usage_amount == null ? null : Number(meter.entry.usage_amount) - breaks.reduce((sum, row) => sum + Number(row.usage ?? 0), 0);
               const exchange = (meter.exchanges ?? []).find((row) => row.date > itemPeriod.start && row.date <= itemPeriod.end);
-              const segments = breaks.length && !exchange
-                ? splitMeterReading(mode, meterPeriod, meter.entry?.previous_reading ?? null, finalValue, breaks)
-                : [];
+              let segments: ReturnType<typeof splitMeterReading> = [];
+              if (breaks.length && !exchange) {
+                try {
+                  segments = splitMeterReading(mode, meterPeriod, meter.entry?.previous_reading ?? null, finalValue, breaks);
+                } catch (reason) {
+                  if (!draftWarnings) throw reason;
+                  draftWarnings.push(`${meter.meter_label || meter.meter_code}: ${reason instanceof Error ? reason.message : String(reason)}`);
+                  return [];
+                }
+              }
               const ownedSegments = segments.map((segment, index) => ({ segment, index })).filter(({ segment }) => {
                 const owner = turnoverOwnerForDate(eligibleContracts, assignment.unit_id, segment.start);
                 return owner?.lease_contract_unit_id === contract.lease_contract_unit_id;
@@ -2425,6 +2434,7 @@ export function KanameterWorkspacePage({
             setSelectedItemId('');
           }} />
         ) : mainTab === "summary" ? (
+          <SummaryErrorBoundary billingMonth={billingMonth}>
           <SummaryView
             assetId={assetId}
             billingMonth={billingMonth}
@@ -2434,8 +2444,6 @@ export function KanameterWorkspacePage({
             contracts={periodContracts}
             tenantAdvances={tenantAdvances}
             chargePeriods={allChargePeriods}
-            confirmed={status === "confirmed"}
-            onToggleTenantAdvance={requestTenantAdvance}
             subItems={subItems}
             surcharges={surcharges}
             surchargePrices={summarySurchargePrices}
@@ -2448,6 +2456,7 @@ export function KanameterWorkspacePage({
             allocatedUsageSettings={allocationUsageSettings}
             columnStorageUserId={profile.user_id}
           />
+          </SummaryErrorBoundary>
         ) : mainTab === "buildingSettings" ? (
           <BuildingSettingsView
             assetId={assetId}
@@ -2598,8 +2607,12 @@ export function KanameterWorkspacePage({
                 {selectedSubItem?.sub_item_kind === "basic" || selectedSubItem?.is_monthly_fixed ? (
                   <BasicChargeTable
                     contracts={billableCategoryContracts}
+                    billingMonth={billingMonth}
+                    tenantAdvances={tenantAdvances}
+                    chargePeriods={allChargePeriods}
                     category={mainTab as UtilityCategory}
                     showBasicCharge={categoryBasicEnabled}
+                    basicSubItemId={categorySubItems.find((item) => item.sub_item_kind === "basic")?.asset_meter_sub_item_id ?? null}
                     monthlyFixedItems={selectedSubItem.calculation_mode === "allocated_amount" ? [selectedSubItem] : groupedFixedItems}
                     monthlyFixedCharges={displayedMonthlyFixedCharges}
                     displayedFixedCharges={billableMonthlyFixedCharges}
@@ -3260,6 +3273,26 @@ function TariffEditorTable({ title, component, tiers, onChange }: {
   );
 }
 
+class SummaryErrorBoundary extends Component<{ billingMonth: string; children: ReactNode }, { error: Error | null }> {
+  state = { error: null as Error | null };
+
+  static getDerivedStateFromError(error: Error) { return { error }; }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error("集計画面の描画に失敗しました", error, info.componentStack);
+  }
+
+  componentDidUpdate(previous: Readonly<{ billingMonth: string; children: ReactNode }>) {
+    if (previous.billingMonth !== this.props.billingMonth && this.state.error) this.setState({ error: null });
+  }
+
+  render() {
+    return this.state.error
+      ? <div className="alert warning" role="alert">集計を表示できませんでした: {this.state.error.message}</div>
+      : this.props.children;
+  }
+}
+
 function SummaryView({
   assetId,
   billingMonth,
@@ -3268,8 +3301,6 @@ function SummaryView({
   contracts,
   tenantAdvances,
   chargePeriods,
-  confirmed,
-  onToggleTenantAdvance,
   meters,
   subItems,
   surcharges,
@@ -3289,8 +3320,6 @@ function SummaryView({
   contracts: ContractUnit[];
   tenantAdvances: TenantAdvanceBilling[];
   chargePeriods: Record<string, { start: string; end: string }>;
-  confirmed: boolean;
-  onToggleTenantAdvance: (contract: ContractUnit, enabled: boolean) => void;
   subItems: MeterSubItem[];
   surcharges: MeterSurcharge[];
   surchargePrices: Record<string, number>;
@@ -3301,6 +3330,7 @@ function SummaryView({
   allocatedUsageSettings: Record<string, { digits: number; mode: "floor" | "round" | "ceil" }>;
   columnStorageUserId: string;
 }) {
+  const draftWarnings: string[] = [];
   const categoryColumns = categories.map((category) => {
     const setting = categorySettings.find((row) => row.category === category);
     const basic = setting?.is_basic_billable ? subItems.find((item) => item.category === category && item.sub_item_kind === "basic") : undefined;
@@ -3331,10 +3361,9 @@ function SummaryView({
     allocatedUsageSettings,
     billingMonth,
     chargePeriods,
+    draftWarnings,
   }, tenantAdvances, nextSurchargePrices);
-  const confirmedRows = amountSections.regular;
-  const billingGroupIds = Array.from(new Set(confirmedRows.map(settlementConfirmedGroupKey)));
-  const summaryRows = billingGroupIds.map((billingGroupId) => {
+  const summaryRowsFor = (confirmedRows: ConfirmedMeterAmount[]) => Array.from(new Set(confirmedRows.map(settlementConfirmedGroupKey))).map((billingGroupId) => {
     const tenantContracts = eligibleContracts.filter((row) => billingGroupKey(row) === billingGroupId);
     const billingRows = confirmedRows.filter((row) =>
       settlementConfirmedGroupKey(row) === billingGroupId,
@@ -3368,6 +3397,8 @@ function SummaryView({
       total: groups.reduce((sum, group) => sum + group.total + (group.surchargeAmount ?? 0), 0),
     };
   });
+  const summaryRows = summaryRowsFor(amountSections.regular);
+  const advanceSummaryRows = summaryRowsFor(amountSections.advance);
   const summaryColumnGroups = [
     "summary-tenant",
     "summary-unit",
@@ -3381,6 +3412,9 @@ function SummaryView({
   ];
   return (
     <section className="summary-view">
+      {[...new Set(draftWarnings)].map((warning) => <p className="alert warning" key={warning}>{warning}</p>)}
+      {([{ rows: summaryRows, key: "regular" }, ...(advanceSummaryRows.length ? [{ rows: advanceSummaryRows, key: "advance" }] : [])]).map(({ rows: sectionRows, key }) => <div key={key} className={key === "advance" ? "advance-summary-section" : undefined}>
+      {key === "advance" && <h3>前倒し分</h3>}
       <div className="table-wrap summary-billing-table">
         <ResizableTable className="summary-table" storageKey="summary-billing" storageUserId={columnStorageUserId} columnGroups={summaryColumnGroups}>
           <thead>
@@ -3413,9 +3447,9 @@ function SummaryView({
             ] : [])}</tr>
           </thead>
           <tbody>
-            {summaryRows.map((row) => (
+            {sectionRows.map((row) => (
               <tr key={row.tenantId}>
-                <td><TenantNameWithRounding name={row.tenantName} contracts={row.tenantContracts} />{(() => { const contract = row.tenantContracts[0]; const end = contractOccupancyDates(contract).end; const checked = tenantAdvances.some((flag) => flag.tenantId === contract.contract?.tenant_id && flag.billingMonth === billingMonth); const monthEnd = new Date(Date.UTC(Number(billingMonth.slice(0, 4)), Number(billingMonth.slice(5, 7)), 0)).toISOString().slice(0, 10); const eligible = end && subItems.some((item) => advanceEligible(chargePeriods[item.asset_meter_sub_item_id]?.end ?? monthEnd, end)); return end && (checked || eligible) ? <label className="advance-billing-toggle"><input type="checkbox" checked={checked} disabled={confirmed} onChange={(event) => onToggleTenantAdvance(contract, event.target.checked)} />解約日までの請求を前倒し</label> : null; })()}</td>
+                <td><TenantNameWithRounding name={row.tenantName} contracts={row.tenantContracts} /></td>
                 <td className="summary-unit-cell">{row.floors}</td>
                 {row.groups.flatMap((group, groupIndex) => [
                   ...(group.basicAmount != null ? [<td className={`numeric ${group.enabled && group.basicEnabled ? "" : "summary-disabled-cell"}`} key={`${groupIndex}-basic`}>{group.enabled && group.basicEnabled ? formatYen(group.basicAmount) : null}</td>] : []),
@@ -3436,37 +3470,22 @@ function SummaryView({
             <tr>
               <th colSpan={2}>合計</th>
               {categoryColumns.flatMap((group, groupIndex) => [
-                ...(group.basic ? [<th className="numeric" key={`${group.category}-basic`}>{formatYen(summaryRows.reduce((sum, row) => sum + (row.groups[groupIndex].basicAmount ?? 0), 0))}</th>] : []),
+                ...(group.basic ? [<th className="numeric" key={`${group.category}-basic`}>{formatYen(sectionRows.reduce((sum, row) => sum + (row.groups[groupIndex].basicAmount ?? 0), 0))}</th>] : []),
                 ...group.custom.flatMap((item, itemIndex) => item.is_monthly_fixed
-                  ? [<th className="numeric" key={`${item.asset_meter_sub_item_id}-amount`}>{formatYen(summaryRows.reduce((sum, row) => sum + row.groups[groupIndex].custom[itemIndex].amount, 0))}</th>]
-                  : [<th className="numeric" key={`${item.asset_meter_sub_item_id}-usage`}>{formatUsagePreservingFraction(summaryRows.reduce((sum, row) => sum + row.groups[groupIndex].custom[itemIndex].usage, 0), item.aggregation_decimal_digits)}</th>, <th className="numeric" key={`${item.asset_meter_sub_item_id}-amount`}>{formatYen(summaryRows.reduce((sum, row) => sum + row.groups[groupIndex].custom[itemIndex].amount, 0))}</th>]),
+                  ? [<th className="numeric" key={`${item.asset_meter_sub_item_id}-amount`}>{formatYen(sectionRows.reduce((sum, row) => sum + row.groups[groupIndex].custom[itemIndex].amount, 0))}</th>]
+                  : [<th className="numeric" key={`${item.asset_meter_sub_item_id}-usage`}>{formatUsagePreservingFraction(sectionRows.reduce((sum, row) => sum + row.groups[groupIndex].custom[itemIndex].usage, 0), item.aggregation_decimal_digits)}</th>, <th className="numeric" key={`${item.asset_meter_sub_item_id}-amount`}>{formatYen(sectionRows.reduce((sum, row) => sum + row.groups[groupIndex].custom[itemIndex].amount, 0))}</th>]),
                 ...(group.showTotal ? [
-                  <th className="numeric" key={`${group.category}-total-usage`}>{formatUsagePreservingFraction(summaryRows.reduce((sum, row) => sum + row.groups[groupIndex].totalUsage, 0), Math.max(0, ...group.custom.map((item) => item.aggregation_decimal_digits)))}</th>,
-                  <th className="numeric" key={`${group.category}-total-amount`}>{formatYen(summaryRows.reduce((sum, row) => sum + row.groups[groupIndex].total, 0))}</th>,
+                  <th className="numeric" key={`${group.category}-total-usage`}>{formatUsagePreservingFraction(sectionRows.reduce((sum, row) => sum + row.groups[groupIndex].totalUsage, 0), Math.max(0, ...group.custom.map((item) => item.aggregation_decimal_digits)))}</th>,
+                  <th className="numeric" key={`${group.category}-total-amount`}>{formatYen(sectionRows.reduce((sum, row) => sum + row.groups[groupIndex].total, 0))}</th>,
                 ] : []),
-                ...(group.surcharge ? [<th className="numeric" key={`${group.category}-surcharge`}>{formatYen(summaryRows.reduce((sum, row) => sum + (row.groups[groupIndex].surchargeAmount ?? 0), 0))}</th>] : []),
+                ...(group.surcharge ? [<th className="numeric" key={`${group.category}-surcharge`}>{formatYen(sectionRows.reduce((sum, row) => sum + (row.groups[groupIndex].surchargeAmount ?? 0), 0))}</th>] : []),
               ])}
-              <th className="numeric">{formatYen(summaryRows.reduce((sum, row) => sum + row.total, 0))}</th>
+              <th className="numeric">{formatYen(sectionRows.reduce((sum, row) => sum + row.total, 0))}</th>
             </tr>
           </tfoot>
         </ResizableTable>
       </div>
-      {amountSections.advance.length > 0 && <div className="advance-summary-section">
-        <h3>前倒し請求分</h3>
-        <div className="table-wrap"><table className="workspace-data-table advance-summary-table">
-          <thead><tr><th>テナント名</th><th>対象期間</th><th>分類</th><th>請求項目</th><th>使用量</th><th>金額（税抜）</th></tr></thead>
-          <tbody>{amountSections.advance.map((row, index) => {
-            const flag = tenantAdvances.find((candidate) => candidate.billingMonth === billingMonth && candidate.tenantId === row.tenant_id);
-            const item = subItems.find((candidate) => candidate.asset_meter_sub_item_id === row.source_id)
-              ?? subItems.find((candidate) => candidate.category === row.category && candidate.sub_item_kind === "custom");
-            const end = item ? chargePeriods[item.asset_meter_sub_item_id]?.end : null;
-            const start = end ? new Date(Date.parse(`${end}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10) : null;
-            const period = start && flag ? `${Number(start.slice(5, 7))}/${Number(start.slice(8, 10))}～${Number(flag.terminationDate.slice(5, 7))}/${Number(flag.terminationDate.slice(8, 10))}` : "—";
-            return <tr key={`${row.tenant_id}-${row.source_id}-${index}`}><td>{row.tenant_name}</td><td>{period}</td><td>{labels[row.category]}</td><td>{row.source_name.replace(/^【前倒し】/, "")}</td><td className="numeric">{row.usage_amount ? formatUsagePreservingFraction(row.usage_amount, row.usage_rounding_digits ?? 1) : "—"}</td><td className="numeric">{formatYen(row.amount)}</td></tr>;
-          })}</tbody>
-          <tfoot><tr><th colSpan={5}>前倒し請求分 合計</th><th className="numeric">{formatYen(amountSections.advance.reduce((sum, row) => sum + Number(row.amount), 0))}</th></tr></tfoot>
-        </table></div>
-      </div>}
+      </div>)}
     </section>
   );
 }
@@ -4766,8 +4785,12 @@ function SettingsView({
 }
 function BasicChargeTable({
   contracts,
+  billingMonth,
+  tenantAdvances,
+  chargePeriods,
   category,
   showBasicCharge,
+  basicSubItemId,
   monthlyFixedItems,
   monthlyFixedCharges,
   allocatedUsages,
@@ -4779,8 +4802,12 @@ function BasicChargeTable({
   onMonthlyFixedChange,
 }: {
   contracts: ContractUnit[];
+  billingMonth: string;
+  tenantAdvances: TenantAdvanceBilling[];
+  chargePeriods: Record<string, { start: string; end: string }>;
   category: UtilityCategory;
   showBasicCharge: boolean;
+  basicSubItemId: string | null;
   monthlyFixedItems: MeterSubItem[];
   monthlyFixedCharges: Record<string, number>;
   allocatedUsages: Record<string, number>;
@@ -4877,24 +4904,63 @@ function BasicChargeTable({
     ...(showBasicCharge ? ["基本料（区画ごと）", "基本料（テナント合計）"] : []),
     ...monthlyFixedItems.flatMap((item) => item.calculation_mode === "allocated_amount" && showAllocatedUsage ? [`${item.sub_item_name} 使用量`, `${item.sub_item_name}（区画ごと）`, `${item.sub_item_name}（テナント合計）`] : [`${item.sub_item_name}（区画ごと）`, `${item.sub_item_name}（テナント合計）`]),
   ];
+  const columnGroups = headers.map((_, index) => index === 0 ? "tenant" : index === 1 ? "floor" : index === 2 ? "unit" : "amount");
+  const groupedHeaders = {
+    leadingCount: 3,
+    groups: [...(showBasicCharge ? ["基本料"] : []), ...monthlyFixedItems.map((item) => item.sub_item_name)],
+    spans: [...(showBasicCharge ? [2] : []), ...monthlyFixedItems.map((item) => item.calculation_mode === "allocated_amount" && showAllocatedUsage ? 3 : 2)],
+    subheaders: [...(showBasicCharge ? ["区画ごと", "テナント合計"] : []), ...monthlyFixedItems.flatMap((item) => item.calculation_mode === "allocated_amount" && showAllocatedUsage ? ["使用量", "区画ごと（税抜）", "テナント合計（税抜）"] : ["区画ごと（税抜）", "テナント合計（税抜）"])],
+  };
+  const advancePeriodFor = (contract: ContractUnit, itemId: string | null) => {
+    const flag = tenantAdvances.find((row) => row.billingMonth === billingMonth && row.tenantId === contract.contract?.tenant_id);
+    const regularEnd = itemId ? chargePeriods[itemId]?.end : null;
+    if (!flag || !regularEnd || regularEnd >= flag.terminationDate) return null;
+    const start = new Date(Date.parse(`${regularEnd}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+    return { start, end: flag.terminationDate };
+  };
+  const advanceBasicAmountFor = (contract: ContractUnit) => {
+    const period = advancePeriodFor(contract, basicSubItemId);
+    return period && basicSubItemId && isBasicChargeBillable(contract.meterBilling[0]?.items, basicSubItemId)
+      ? contractBasicChargeAmount([contract], category, period) : 0;
+  };
+  const advanceFixedAmountFor = (contract: ContractUnit, item: MeterSubItem) => {
+    const period = advancePeriodFor(contract, item.asset_meter_sub_item_id);
+    const amount = displayedFixedAmountFor(contract, item);
+    return period && amount ? prorateUtilityFixedAmount(amount, contract, period) : 0;
+  };
+  const advanceContracts = eligibleContracts.filter((contract) =>
+    (showBasicCharge && basicSubItemId && isBasicChargeBillable(contract.meterBilling[0]?.items, basicSubItemId) && advancePeriodFor(contract, basicSubItemId))
+    || monthlyFixedItems.some((item) => advancePeriodFor(contract, item.asset_meter_sub_item_id) && displayedFixedAmountFor(contract, item) !== 0));
+  const advanceTenantContractsFor = (contract: ContractUnit) => advanceContracts.filter((row) => tenantKey(row) === tenantKey(contract));
+  const advanceRows = advanceContracts.map((contract, index) => {
+    const firstInTenant = index === 0 || tenantKey(advanceContracts[index - 1]) !== tenantKey(contract);
+    const tenantRowSpan = advanceTenantContractsFor(contract).length;
+    const floor = contract.unit?.floor_label ?? "";
+    const firstOnFloor = firstInTenant || (advanceContracts[index - 1]?.unit?.floor_label ?? "") !== floor;
+    let floorRowSpan = 1;
+    while (index + floorRowSpan < advanceContracts.length && tenantKey(advanceContracts[index + floorRowSpan]) === tenantKey(contract)
+      && (advanceContracts[index + floorRowSpan].unit?.floor_label ?? "") === floor) floorRowSpan++;
+    return [
+      firstInTenant ? mergedTableCell(<TenantNameWithRounding name={billingGroupTenantName(contract)} contracts={advanceTenantContractsFor(contract)} />, tenantRowSpan) : skippedTableCell(),
+      firstOnFloor ? mergedTableCell(formatFloor(contract.unit?.floor_label), floorRowSpan) : skippedTableCell(),
+      contract.unit?.unit_name || contract.unit?.unit_code || "—",
+      ...(showBasicCharge ? [formatYen(advanceBasicAmountFor(contract)), firstInTenant
+        ? mergedTableCell(formatYen(advanceTenantContractsFor(contract).reduce((sum, row) => sum + advanceBasicAmountFor(row), 0)), tenantRowSpan) : skippedTableCell()] : []),
+      ...monthlyFixedItems.flatMap((item) => [
+        ...(item.calculation_mode === "allocated_amount" && showAllocatedUsage ? ["—"] : []),
+        formatYen(advanceFixedAmountFor(contract, item)),
+        firstInTenant ? mergedTableCell(formatYen(advanceTenantContractsFor(contract).reduce((sum, row) => sum + advanceFixedAmountFor(row, item), 0)), tenantRowSpan) : skippedTableCell(),
+      ]),
+    ];
+  });
 
   return (
     <>
     <DataTable
       headers={headers}
       storageKey="basic-charge"
-      columnGroups={headers.map((_, index) => {
-        if (index === 0) return "tenant";
-        if (index === 1) return "floor";
-        if (index === 2) return "unit";
-        return "amount";
-      })}
-      groupedHeaders={{
-        leadingCount: 3,
-        groups: [...(showBasicCharge ? ["基本料"] : []), ...monthlyFixedItems.map((item) => item.sub_item_name)],
-        spans: [...(showBasicCharge ? [2] : []), ...monthlyFixedItems.map((item) => item.calculation_mode === "allocated_amount" && showAllocatedUsage ? 3 : 2)],
-        subheaders: [...(showBasicCharge ? ["区画ごと", "テナント合計"] : []), ...monthlyFixedItems.flatMap((item) => item.calculation_mode === "allocated_amount" && showAllocatedUsage ? ["使用量", "区画ごと（税抜）", "テナント合計（税抜）"] : ["区画ごと（税抜）", "テナント合計（税抜）"])],
-      }}
+      columnGroups={columnGroups}
+      groupedHeaders={groupedHeaders}
       rows={eligibleContracts.map((contract, index) => {
         const firstInTenant = index === 0 || tenantKey(eligibleContracts[index - 1]) !== tenantKey(contract);
         const tenantRowSpan = tenantContractsFor(contract).length;
@@ -4949,6 +5015,15 @@ function BasicChargeTable({
         }),
       ]}
     />
+    {advanceRows.length > 0 && <div className="advance-meter-section"><h3>前倒し分</h3><DataTable
+      headers={headers}
+      storageKey="basic-charge"
+      columnGroups={columnGroups}
+      groupedHeaders={groupedHeaders}
+      rows={advanceRows}
+      totalRow={["合計", "", "", ...(showBasicCharge ? [formatYen(advanceContracts.reduce((sum, row) => sum + advanceBasicAmountFor(row), 0)), formatYen(advanceContracts.reduce((sum, row) => sum + advanceBasicAmountFor(row), 0))] : []),
+        ...monthlyFixedItems.flatMap((item) => { const total = formatYen(advanceContracts.reduce((sum, row) => sum + advanceFixedAmountFor(row, item), 0)); return item.calculation_mode === "allocated_amount" && showAllocatedUsage ? ["—", total, total] : [total, total]; })]}
+    /></div>}
     {fixedModalOpen && <div className="calculator-modal-backdrop" role="presentation" onMouseDown={() => setFixedModalOpen(false)}><section className="calculator-modal fixed-charge-modal" role="dialog" aria-modal="true" aria-label="定額設定" onMouseDown={(event) => event.stopPropagation()}><header><div><span className="eyebrow">FIXED CHARGES</span><h2>定額設定</h2></div><button type="button" className="calculator-modal-close" aria-label="閉じる" onClick={() => setFixedModalOpen(false)}>×</button></header><p>毎月定額・毎年定額の請求をテナントごとに設定します。</p><div className="fixed-charge-form"><h3>請求を追加</h3><label>請求項目<select value={draftItemId} onChange={(event) => setDraftItemId(event.target.value)}>{configurableFixedItems.map((item) => <option key={item.asset_meter_sub_item_id} value={item.asset_meter_sub_item_id}>{item.sub_item_name}（{item.calculation_mode === "annual_fixed" ? "毎年定額" : "毎月定額"}）</option>)}</select></label><label>テナント<select value={draftTenantKey} onChange={(event) => setDraftTenantKey(event.target.value)}>{tenantOptions.map((contract) => <option key={tenantKey(contract)} value={tenantKey(contract)}>{billingGroupTenantName(contract)}</option>)}</select></label><label>請求額（税抜）<input type="text" inputMode="numeric" value={draftAmount} placeholder="例：120,000" onChange={(event) => setDraftAmount(event.target.value)} /></label>{selectedFixedItem?.calculation_mode === "annual_fixed" && <label>請求月<select value={draftAnnualMonth} onChange={(event) => setDraftAnnualMonth(Number(event.target.value))}>{Array.from({ length: 12 }, (_, index) => index + 1).map((month) => <option key={month} value={month}>{month}月</option>)}</select></label>}<button type="button" className="primary" disabled={!selectedFixedItem || !selectedTenantContract || !(Number(draftAmount.replace(/,/g, "")) > 0)} onClick={addFixedCharge}>請求を追加</button></div><div className="fixed-charge-list"><h3>設定済みの請求</h3>{configuredCharges.length ? configuredCharges.map(({ item, contract, amount, annualMonth }) => <button type="button" className="fixed-charge-list-row" key={`${contract.lease_contract_unit_id}|${item.asset_meter_sub_item_id}`} onClick={() => { setDraftItemId(item.asset_meter_sub_item_id); setDraftTenantKey(tenantKey(contract)); setDraftAmount(String(amount)); setDraftAnnualMonth(annualMonth ?? 1); }}><span><strong>{billingGroupTenantName(contract)}</strong><small>{item.sub_item_name}</small></span><span>{formatYen(amount)}{item.calculation_mode === "annual_fixed" ? `／${annualMonth ?? 1}月請求` : "／毎月"}</span></button>) : <p className="empty-state">設定済みの定額請求はありません。</p>}</div><footer><button type="button" className="secondary" onClick={() => setFixedModalOpen(false)}>閉じる</button></footer></section></div>}
     </>
   );
@@ -5132,7 +5207,7 @@ function expandTurnoverMeterRows(
     });
     const finalValue = drafts[meter.asset_meter_id]?.final ?? String((mode === "reading" ? meter.entry?.current_reading
       : meter.entry?.usage_amount == null || dates.some((date, index) => values[index].trim() === "") ? null
-        : Number(meter.entry.usage_amount) - values.reduce((sum, value) => sum + Number(value), 0)) ?? "");
+        : values.reduce((remaining, value) => subtractMeterValues(remaining, Number(value)), Number(meter.entry.usage_amount))) ?? "");
     const unitId = meter.assignments[0].unit_id;
     return Array.from({ length: dates.length + 1 }, (_, index) => {
       const start = index === 0 ? meterPeriod.start : nextDay(dates[index - 1]);
@@ -5143,7 +5218,7 @@ function expandTurnoverMeterRows(
       const current = value.trim() === "" ? null : Number(value);
       const previousValue = index === 0 ? meter.entry?.previous_reading ?? null : values[index - 1].trim() === "" ? null : Number(values[index - 1]);
       const previous = mode === "reading" ? previousValue : null;
-      const usage = current == null || !Number.isFinite(current) ? null : mode === "reading" ? previous == null ? null : current - previous : current;
+      const usage = current == null || !Number.isFinite(current) ? null : mode === "reading" ? previous == null ? null : subtractMeterValues(current, previous) : current;
       return {
         ...meter,
         asset_meter_id: `${meter.asset_meter_id}:turnover:${index}`,
@@ -5187,7 +5262,7 @@ function expandExchangeMeterRows(
     const draft = drafts[originalMeterId] ?? {};
     const readingMode = effectiveInputMode(meter) === "reading";
     const oldStored = readingMode ? meter.entry?.exchange_removed_reading : meter.turnoverBreaks?.find((row) => row.date === exchange.date)?.usage;
-    const newStored = readingMode ? meter.entry?.current_reading : meter.entry?.usage_amount == null || oldStored == null ? null : Number(meter.entry.usage_amount) - Number(oldStored);
+    const newStored = readingMode ? meter.entry?.current_reading : meter.entry?.usage_amount == null || oldStored == null ? null : subtractMeterValues(Number(meter.entry.usage_amount), Number(oldStored));
     const removed = value(draft.removed, oldStored);
     const installed = value(draft.installed, meter.entry?.exchange_installed_reading);
     const current = value(meter.turnoverPart?.boundary ? undefined : draft.current, newStored);
@@ -5195,47 +5270,16 @@ function expandExchangeMeterRows(
     const common = { ...meter, meter_label: null };
     return [
       { ...common, asset_meter_id: `${meter.asset_meter_id}:exchange:old`, meter_code: exchange.oldName,
-        entry: { previous_reading: readingMode ? previous : null, current_reading: readingMode ? removed : null, usage_amount: readingMode ? previous == null || removed == null ? null : removed - previous : removed },
+        entry: { previous_reading: readingMode ? previous : null, current_reading: readingMode ? removed : null, usage_amount: readingMode ? previous == null || removed == null ? null : subtractMeterValues(removed, previous) : removed },
         exchangePart: { originalMeterId, side: "old" as const, date: exchange.date } },
       { ...common, asset_meter_id: `${meter.asset_meter_id}:exchange:new`, meter_code: exchange.newName, sort_order: meter.sort_order + 0.1,
-        entry: { previous_reading: readingMode ? installed : null, current_reading: readingMode ? current : null, usage_amount: readingMode ? installed == null || current == null ? null : current - installed : current },
+        entry: { previous_reading: readingMode ? installed : null, current_reading: readingMode ? current : null, usage_amount: readingMode ? installed == null || current == null ? null : subtractMeterValues(current, installed) : current },
         exchangePart: { originalMeterId, side: "new" as const, date: exchange.date } },
     ];
   });
 }
 
-function CustomItemTable({
-  billingMonth,
-  meters,
-  contracts,
-  turnoverContracts,
-  turnoverPeriod,
-  turnoverDemo,
-  category,
-  billingFrequency,
-  lineItemId,
-  unitPriceOverride,
-  defaultUnitPrice,
-  defaultPriceMode,
-  variablePriceForUnpricedOnly,
-  taxMode,
-  amountCalculationScope,
-  taxRoundingMode,
-  values,
-  exchangeReadingDrafts,
-  advancedTenantIds,
-  saveStates,
-  confirmed,
-  usageHistory,
-  rolloverValues,
-  columnStorageUserId,
-  usageOnly,
-  onChange,
-  onBlur,
-  onExchangeInstalledChange,
-  onExchangeInstalledBlur,
-  onToggleTenantAdvance,
-}: {
+function CustomItemTable(props: {
   billingMonth: string;
   meters: MeterReadingRow[];
   contracts: ContractUnit[];
@@ -5269,7 +5313,27 @@ function CustomItemTable({
   onExchangeInstalledChange?: (meter: MeterReadingRow, value: string) => void;
   onExchangeInstalledBlur?: (meter: MeterReadingRow) => void;
   onToggleTenantAdvance?: (contract: ContractUnit, enabled: boolean) => void;
+  section?: "regular" | "advance";
+  layoutMeters?: MeterReadingRow[];
 }) {
+  const {
+    billingMonth, meters, contracts, turnoverContracts, turnoverPeriod, turnoverDemo, category,
+    billingFrequency, lineItemId, unitPriceOverride, defaultUnitPrice, defaultPriceMode,
+    variablePriceForUnpricedOnly, taxMode, amountCalculationScope, taxRoundingMode, values,
+    exchangeReadingDrafts, advancedTenantIds, saveStates, confirmed, usageHistory,
+    rolloverValues, columnStorageUserId, usageOnly, onChange, onBlur,
+    onExchangeInstalledChange, onExchangeInstalledBlur, onToggleTenantAdvance, section, layoutMeters,
+  } = props;
+  if (!section) {
+    const advanceMeters = meters.filter(isAdvanceDisplayMeter);
+    if (advanceMeters.length) {
+      const advanceIds = new Set(advanceMeters.map((meter) => meter.asset_meter_id));
+      return <>
+        <CustomItemTable {...props} section="regular" layoutMeters={meters} meters={meters.filter((meter) => !advanceIds.has(meter.asset_meter_id))} />
+        <div className="advance-meter-section"><h3>前倒し分</h3><CustomItemTable {...props} section="advance" layoutMeters={meters} meters={advanceMeters} /></div>
+      </>;
+    }
+  }
   const turnoverMeterIds = new Set(meters.filter((meter) => turnoverContracts && turnoverPeriod && turnoverDatesForMeter(meter, turnoverContracts, turnoverPeriod).length > 0).map((meter) => meter.asset_meter_id));
   const splitBillingTenantIds = new Set(
     contracts.flatMap((contract) => {
@@ -5305,7 +5369,7 @@ function CustomItemTable({
     );
   const settlementTenantIds = new Set(contracts.filter((contract) => contract.settlement_lease_contract_unit_id).map((contract) => contract.contract?.tenant_id).filter((id): id is string => Boolean(id)));
   const splitBillingTenantIdsWithMultipleGroups = new Set([...splitBillingTenantIds, ...settlementTenantIds].filter((tenantId) => {
-    const groups = new Set(meters.flatMap((meter) => meter.assignments.flatMap((assignment) => {
+    const groups = new Set((layoutMeters ?? meters).flatMap((meter) => meter.assignments.flatMap((assignment) => {
       const contract = contracts.find((candidate) => candidate.unit?.unit_id === assignment.unit_id || candidate.member_unit_ids?.includes(assignment.unit_id));
       return contract?.contract?.tenant_id === tenantId ? [billingGroupKey(contract)] : [];
     })));
@@ -5363,7 +5427,7 @@ function CustomItemTable({
   };
   const meterUsage = (meter: MeterReadingRow) => calculatedMeterUsage(meter, meters, rawMeterUsage);
   const rawChargeUsage = (meter: MeterReadingRow) => unroundedMeterUsage(meter, meters, rawMeterUsage);
-  const showReadings = meters.some((meter) => effectiveInputMode(meter) === "reading");
+  const showReadings = (layoutMeters ?? meters).some((meter) => effectiveInputMode(meter) === "reading");
   const comparisonRatio = (current: number, comparison: number | undefined) =>
     comparison == null || comparison === 0 ? null : (current / comparison) * 100;
   const unitPrice = (meter: MeterReadingRow, targetContract?: ContractUnit) => {
@@ -5628,11 +5692,14 @@ function CustomItemTable({
   });
   return (
     <>
-      {usageOnly ? <div className="table-wrap"><table className="workspace-data-table usage-only-table">
-        <thead><tr><th rowSpan={2}>テナント名</th><th rowSpan={2}>階数</th><th rowSpan={2}>区画</th><th rowSpan={showsInclusiveAndExclusiveAmounts ? undefined : 2} colSpan={showsInclusiveAndExclusiveAmounts ? 2 : undefined}>単価</th><th rowSpan={2}>使用量</th><th rowSpan={2}>金額</th><th colSpan={2}>テナント合計</th><th colSpan={2}>前月</th><th colSpan={2}>前年同月</th></tr><tr>{showsInclusiveAndExclusiveAmounts && <><th>税込</th><th>税抜</th></>}<th>使用量</th><th>金額</th><th>使用量</th><th>当月比</th><th>使用量</th><th>当月比</th></tr></thead>
+      {usageOnly ? <div className="table-wrap"><ResizableTable className="workspace-data-table usage-only-table" storageKey="readings-usage-only" storageUserId={columnStorageUserId} columnGroups={[
+        "tenant", "floor", "unit", ...(showsInclusiveAndExclusiveAmounts ? ["price", "price"] : ["price"]),
+        "usage", "amount", "usage", "amount", "usage", "comparison", "usage", "comparison",
+      ]}>
+        <thead><tr><ColumnHeader rowSpan={2} columnGroup="tenant">テナント名</ColumnHeader><ColumnHeader rowSpan={2} columnGroup="floor">階数</ColumnHeader><ColumnHeader rowSpan={2} columnGroup="unit">区画</ColumnHeader>{showsInclusiveAndExclusiveAmounts ? <th colSpan={2}>単価</th> : <ColumnHeader rowSpan={2} columnGroup="price">単価</ColumnHeader>}<ColumnHeader rowSpan={2} columnGroup="usage">使用量</ColumnHeader><ColumnHeader rowSpan={2} columnGroup="amount">金額</ColumnHeader><th colSpan={2}>テナント合計</th><th colSpan={2}>前月</th><th colSpan={2}>前年同月</th></tr><tr>{showsInclusiveAndExclusiveAmounts && <><ColumnHeader columnGroup="price">税込</ColumnHeader><ColumnHeader columnGroup="price">税抜</ColumnHeader></>}<ColumnHeader columnGroup="usage">使用量</ColumnHeader><ColumnHeader columnGroup="amount">金額</ColumnHeader><ColumnHeader columnGroup="usage">使用量</ColumnHeader><ColumnHeader columnGroup="comparison">当月比</ColumnHeader><ColumnHeader columnGroup="usage">使用量</ColumnHeader><ColumnHeader columnGroup="comparison">当月比</ColumnHeader></tr></thead>
         <tbody>{usageOnlyRows.map((row, index) => { const firstInTenant = index === 0 || usageOnlyRows[index - 1].tenantKey !== row.tenantKey; let tenantRowCount = 1; while (index + tenantRowCount < usageOnlyRows.length && usageOnlyRows[index + tenantRowCount].tenantKey === row.tenantKey) tenantRowCount += 1; return <tr key={row.key}>{firstInTenant && <td className="tenant-cell tenant-identity" rowSpan={tenantRowCount}><strong>{row.tenantName}</strong></td>}<td>{row.floor}</td><td>{row.unitName}</td>{showsInclusiveAndExclusiveAmounts && <td className="numeric">{row.unitPriceInclusive}</td>}<td className="numeric">{row.unitPriceExclusive}</td><td className="numeric"><strong>{formatUsage(row.usage, row.digits)}</strong></td><td className="numeric">{formatYen(row.amount)}</td><td className="numeric">{formatUsage(row.tenantUsage, row.digits)}</td><td className="numeric">{formatYen(row.tenantAmount)}</td><td className="numeric">{formatUsage(row.previousUsage, row.digits)}</td><td className="numeric">{formatComparison(comparisonRatio(row.usage, row.previousUsage))}</td><td className="numeric">{formatUsage(row.previousYearUsage, row.digits)}</td><td className="numeric">{formatComparison(comparisonRatio(row.usage, row.previousYearUsage))}</td></tr>; })}{!usageOnlyRows.length && <tr><td colSpan={12 + (showsInclusiveAndExclusiveAmounts ? 1 : 0)} className="empty-cell">対象メーターがありません。</td></tr>}</tbody>
         {!!usageOnlyRows.length && <tfoot><tr className="table-total-row"><th colSpan={4 + (showsInclusiveAndExclusiveAmounts ? 1 : 0)}>合計</th><th className="numeric">{formatUsage(usageOnlyRows.reduce((sum, row) => sum + row.usage, 0), aggregationTotalDigits)}</th><th className="numeric">{formatYen(usageOnlyRows.reduce((sum, row) => sum + row.amount, 0))}</th><th className="numeric">—</th><th className="numeric">—</th><th className="numeric">{formatUsage(usageOnlyRows.reduce((sum, row) => sum + row.previousUsage, 0), aggregationTotalDigits)}</th><th className="numeric">{formatComparison(comparisonRatio(usageOnlyRows.reduce((sum, row) => sum + row.usage, 0), usageOnlyRows.reduce((sum, row) => sum + row.previousUsage, 0)))}</th><th className="numeric">{formatUsage(usageOnlyRows.reduce((sum, row) => sum + row.previousYearUsage, 0), aggregationTotalDigits)}</th><th className="numeric">{formatComparison(comparisonRatio(usageOnlyRows.reduce((sum, row) => sum + row.usage, 0), usageOnlyRows.reduce((sum, row) => sum + row.previousYearUsage, 0)))}</th></tr></tfoot>}
-      </table></div> : <div className="table-wrap">
+      </ResizableTable></div> : <div className="table-wrap">
       <ResizableTable className="workspace-data-table" storageKey={`readings-${showReadings ? "reading" : "usage"}`} storageUserId={columnStorageUserId} columnGroups={[
         "tenant", "floor", "unit", "meter", "price", ...(showsInclusiveAndExclusiveAmounts ? ["price"] : []),
         ...(showReadings ? ["reading", "reading"] : []),
@@ -5841,7 +5908,7 @@ function CustomItemTable({
                         name={contract?.contract?.tenant?.tenant_name ?? "空室"}
                         contracts={tenantMeters.map((tenantMeter) => contractFor(tenantMeter)).filter((item): item is ContractUnit => Boolean(item))}
                       />}
-                      {!allocationOwner && contract?.contract?.tenant_id && turnoverPeriod && !orderedMeters.slice(0, index).some((candidate) => contractFor(candidate)?.contract?.tenant_id === contract.contract?.tenant_id) && (() => { const end = contractOccupancyDates(contract).end; const checked = advancedTenantIds?.has(contract.contract!.tenant_id) ?? false; return end && (checked || advanceEligible(turnoverPeriod.end, end)) ? <label className="advance-billing-toggle"><input type="checkbox" checked={checked} disabled={confirmed || !onToggleTenantAdvance} onChange={(event) => onToggleTenantAdvance?.(contract, event.target.checked)} />解約日までの請求を前倒し</label> : null; })()}
+                      {section !== "advance" && !allocationOwner && contract?.contract?.tenant_id && turnoverPeriod && !orderedMeters.slice(0, index).some((candidate) => contractFor(candidate)?.contract?.tenant_id === contract.contract?.tenant_id) && (() => { const end = contractOccupancyDates(contract).end; const checked = advancedTenantIds?.has(contract.contract!.tenant_id) ?? false; return end && (checked || advanceEligible(turnoverPeriod.end, end)) ? <label className="advance-billing-toggle"><input type="checkbox" checked={checked} disabled={confirmed || !onToggleTenantAdvance} onChange={(event) => onToggleTenantAdvance?.(contract, event.target.checked)} />解約日までの請求を前倒し</label> : null; })()}
                     </span>
                   </td>
                 )}
@@ -6163,12 +6230,6 @@ function SurchargeWorkspace({
     (tenantOrder.get(surchargeTenantKey(left)) ?? Number.MAX_SAFE_INTEGER) - (tenantOrder.get(surchargeTenantKey(right)) ?? Number.MAX_SAFE_INTEGER) ||
     compareText(left.unit?.floor_label, right.unit?.floor_label) || compareText(left.unit?.unit_name || left.unit?.unit_code, right.unit?.unit_name || right.unit?.unit_code));
   const billingGroupIds = Array.from(new Set(sortedEligibleContracts.map((row) => billingGroupKey(row))));
-  const firstUnitByTenant = new Map<string, string>();
-  sortedEligibleContracts.forEach((contract) => {
-    const tenantId = contract.contract?.tenant_id;
-    const unitId = contract.unit?.unit_id;
-    if (tenantId && unitId && !firstUnitByTenant.has(tenantId)) firstUnitByTenant.set(tenantId, unitId);
-  });
   const subItemIds = Array.from(new Set(surchargeMeters.map((meter) => meter.subItem.asset_meter_sub_item_id)));
   const aggregationDigits = Math.max(0, ...surchargeMeters.map((meter) => meter.subItem.aggregation_decimal_digits));
   const currentAdvanceRows = buildMeterAmountSections({
@@ -6176,17 +6237,21 @@ function SurchargeWorkspace({
     surcharges: [], surchargePrices: {}, unitPriceCalculations, billingLineItems: [], monthlyFixedCharges,
     billingMonth, chargePeriods,
   }, tenantAdvances).advance.filter((row) => row.category === "electric" && row.source_kind === "subItem");
+  const advanceUsageFor = (tenantContracts: ContractUnit[]) => {
+    const tenantId = tenantContracts[0]?.contract?.tenant_id;
+    if (!tenantId) return 0;
+    const rows = buildMeterAmountSections({
+      contracts: tenantContracts,
+      meters: allMeters.filter((meter) => includesSurchargeDenominator(meter.surcharge_exclusion_mode)),
+      categorySettings, utilitySettings, subItems, surcharges: [], surchargePrices: {},
+      unitPriceCalculations, billingLineItems: [], monthlyFixedCharges, billingMonth, chargePeriods,
+    }, tenantAdvances).advance;
+    return rows.filter((row) => row.tenant_id === tenantId && row.category === 'electric'
+      && row.source_kind === 'subItem' && subItemIds.includes(row.source_id))
+      .reduce((sum, row) => sum + Number(row.usage_amount ?? 0), 0);
+  };
   const currentAdvanceByTenant = new Map(tenantAdvances.filter((flag) => flag.billingMonth === billingMonth).map((flag) => {
-    const tenantUnitIds = new Set(eligibleContracts.filter((contract) => contract.contract?.tenant_id === flag.tenantId)
-      .flatMap((contract) => contract.unit?.unit_id ? [contract.unit.unit_id] : []));
-    const usage = allMeters.reduce((total, meter) => {
-      if (!meter.advanceBilling || meter.is_allocation_source || isCombinedAllocationSource(meter, allMeters)) return total;
-      const part = splitAdvanceMeter(meter, chargePeriods[meter.subItem.asset_meter_sub_item_id]).advance;
-      if (!part || !includesSurchargeDenominator(meter.surcharge_exclusion_mode)) return total;
-      const tenantShare = meter.assignments.filter((assignment) => tenantUnitIds.has(assignment.unit_id))
-        .reduce((sum, assignment) => sum + meterAllocationShare(meter, assignment.unit_id, allMeters), 0);
-      return total + calculatedMeterUsage(part, allMeters, storedMeterUsage) * tenantShare;
-    }, 0);
+    const usage = advanceUsageFor(eligibleContracts.filter((contract) => contract.contract?.tenant_id === flag.tenantId));
     const recovery = currentAdvanceRows.filter((row) => row.tenant_id === flag.tenantId)
       .reduce((sum, row) => sum + Number(row.amount ?? 0), 0);
     return [flag.tenantId, { flag, usage, recovery }] as const;
@@ -6211,31 +6276,24 @@ function SurchargeWorkspace({
     if (!meterItem) return 0;
     const item = subItems.find((candidate) => candidate.asset_meter_sub_item_id === meterItem.asset_meter_sub_item_id);
     if (!item) return 0;
-    const usageRows = itemMeters.flatMap((meter) => {
-      if (meter.is_allocation_source || isCombinedAllocationSource(meter, surchargeMeters)) return [];
-      if (purpose === 'denominator' && !includesSurchargeDenominator(meter.surcharge_exclusion_mode)) return [];
-      if (purpose === 'billing' && !includesSurchargeBilling(meter.surcharge_exclusion_mode)) return [];
-      const currentUsage = calculatedMeterUsage(meter, surchargeMeters, storedMeterUsage);
-       const usage = currentUsage;
-      return meter.assignments.flatMap((assignment) => {
-        const included = surchargeAssignmentIncluded(assignment, unitIds, firstUnitByTenant, tenantIds);
-        return included ? [{
-        meterId: `${meter.asset_meter_id}:${assignment.unit_id}`,
-        unitId: assignment.unit_id,
-        usage: usage * meterAllocationShare(meter, assignment.unit_id, surchargeMeters),
-        usageDigits: meter.fixedValue ? Math.max(item.aggregation_decimal_digits, fractionDigits(meter.fixedValue.usage)) : undefined,
-        price: null,
-        }] : [];
-      });
+    const targetContracts = eligibleContracts.filter((contract) =>
+      contract.unit?.unit_id && unitIds.has(contract.unit.unit_id)
+      && (!contract.contract?.tenant_id || tenantIds.has(contract.contract.tenant_id)));
+    if (!targetContracts.length) return 0;
+    // 小分類の確定明細を唯一の使用量ソースにする。増額分独自のメーター集計・丸めは行わない。
+    const selectedMeters = allMeters.filter((meter) =>
+      meter.subItem.asset_meter_sub_item_id === item.asset_meter_sub_item_id
+      && (purpose === 'all' || (purpose === 'denominator'
+        ? includesSurchargeDenominator(meter.surcharge_exclusion_mode)
+        : includesSurchargeBilling(meter.surcharge_exclusion_mode))));
+    const rows = buildConfirmedMeterAmounts({
+      contracts: targetContracts,
+      meters: selectedMeters.map((meter) => splitAdvanceMeter(meter, chargePeriods[meter.subItem.asset_meter_sub_item_id]).regular),
+      categorySettings, utilitySettings,
+      subItems: [item], surcharges: [], surchargePrices: {}, unitPriceCalculations,
+      billingLineItems: [], monthlyFixedCharges, billingMonth, chargePeriods,
     });
-    // 増額分では使用量を独自に丸め直さず、小分類と同じ集計単位・端数処理で
-    // 算出した使用量をそのまま受け取る。
-    return calculateUsageCharge(
-      usageRows,
-      item.aggregation_decimal_digits,
-      item.usage_rounding_mode,
-      item.amount_calculation_scope,
-    ).usage;
+    return surchargeConfirmedUsage(rows, item.asset_meter_sub_item_id);
   };
   const usageForUnitIds = (unitIds: Set<string>, purpose: 'denominator' | 'billing', tenantIds: Set<string>) => subItemIds.reduce((total, subItemId) => {
     const itemMeters = surchargeMeters.filter((meter) => meter.subItem.asset_meter_sub_item_id === subItemId);
@@ -6274,12 +6332,8 @@ function SurchargeWorkspace({
   // 除外は増額分の配賦先と、その分母となる使用量だけに適用する。
   // 既に回収している電気代・基本料は除外テナント分も仕入から差し引き、
   // 残った回収不足額を除外していないテナントの使用量だけで割り振る。
-  const recoveryContracts = eligibleContracts;
   const recoveryUsage = tenantRows.reduce((total, row) => total + (row.excluded ? 0 : row.usage), 0);
-  const electricUtilitySetting = utilitySettings.find((setting) => setting.category === "electric");
-  const electricBasicItem = subItems.find((item) => item.category === "electric" && item.sub_item_kind === "basic");
-  const customRecoveryIds = subItems.filter((item) => item.category === "electric" && item.sub_item_kind === "custom").map((item) => item.asset_meter_sub_item_id);
-  // 表の金額は小分類と同じ確定明細を区画ごとに集計する。増額分単価を掛け直さない。
+  // 回収額は小分類の確定明細を参照する。増額分の表には別途、使用量と増額分単価から請求額を表示する。
   const subItemAmounts = tenantRows.map((row, index) => {
     const sections = buildMeterAmountSections({
       contracts: row.tenantContracts, meters: allMeters, categorySettings, utilitySettings,
@@ -6288,92 +6342,26 @@ function SurchargeWorkspace({
     }, tenantAdvances);
     const tenantId = row.tenantContracts[0]?.contract?.tenant_id ?? "";
     const firstTenantRow = !tenantRows.slice(0, index).some((previous) => previous.tenantContracts[0]?.contract?.tenant_id === tenantId);
-    const regularAmount = row.tenantContracts.some((contract) => eligibleContracts.includes(contract))
-      ? sections.regular.filter((amount) => amount.category === "electric" && amount.source_kind === "subItem")
-        .reduce((sum, amount) => sum + Number(amount.amount ?? 0), 0)
-      : 0;
+    const regularRows = row.tenantContracts.some((contract) => eligibleContracts.includes(contract))
+      ? sections.regular.filter((amount) => amount.category === "electric" && amount.source_kind === "subItem") : [];
+    const regularAmount = regularRows.reduce((sum, amount) => sum + Number(amount.amount ?? 0), 0);
+    const regularInclusiveAmount = regularRows.reduce((sum, amount) =>
+      sum + Math.round(Number(amount.amount ?? 0) * (1 + DEFAULT_CONSUMPTION_TAX_RATE)), 0);
     const advanceAmount = sections.advance.filter((amount) => amount.category === "electric" && amount.source_kind === "subItem")
       .reduce((sum, amount) => sum + Number(amount.amount ?? 0), 0);
     const currentFlag = currentAdvanceByTenant.get(tenantId)?.flag;
     const priorAmount = firstTenantRow ? priorAdvanceRecovery.filter((entry) => entry.tenantId === tenantId)
       .reduce((sum, entry) => sum + entry.amount, 0) : 0;
-    return { regularAmount, advanceAmount, priorAmount, currentFlag };
+    return { regularAmount, regularInclusiveAmount, advanceAmount, priorAmount, currentFlag };
   });
-  const recoveryAmounts = recoveryContracts.reduce((totals, contract) => {
-    const basic = contract.basics.find((row) => row.category === "electric");
-    const basicAmount = Number(basic?.amount ?? 0);
-    const basicTaxMode = electricBasicItem?.tax_mode === "inclusive"
-      ? "inclusive"
-      : basic?.tax_mode ?? electricBasicItem?.tax_mode ?? "exclusive";
-    const basicExclusive = basicTaxMode === "inclusive"
-      ? exclusiveAmountFromInclusive(basicAmount, electricBasicItem?.tax_rounding_mode ?? "floor")
-      : basicAmount;
-    const basicInclusive = basicTaxMode === "inclusive"
-      ? basicAmount
-      : Math.round(basicAmount * (1 + DEFAULT_CONSUMPTION_TAX_RATE));
-    const unitId = contract.unit?.unit_id;
-    const customAmounts = customRecoveryIds.reduce((itemTotals, subItemId) => {
-      const item = subItems.find((row) => row.asset_meter_sub_item_id === subItemId);
-      if (!item || !unitId) return itemTotals;
-      if (item.is_monthly_fixed) {
-        const amount = monthlyFixedCharges[`${contract.lease_contract_unit_id}|${subItemId}`] ?? 0;
-        return {
-          exclusive: itemTotals.exclusive + amount,
-          inclusive: itemTotals.inclusive + Math.round(amount * (1 + DEFAULT_CONSUMPTION_TAX_RATE)),
-        };
-      }
-      const itemMeters = surchargeMeters.filter((meter) =>
-        meter.subItem.asset_meter_sub_item_id === subItemId
-      );
-      const usage = usageForMeters(itemMeters, new Set([unitId]), 'all', new Set(contract.contract?.tenant_id ? [contract.contract.tenant_id] : []));
-      const contractItemPrice = contract.prices.find((row) => row.asset_billing_line_item_id === item.asset_billing_line_item_id);
-      const contractCategoryPrice = contract.categoryPrices.find((row) => row.category === "electric");
-      const contractPrice = contractUnitPriceForBillingMonth(contractItemPrice, billingMonth)
-        ?? contractUnitPriceForBillingMonth(contractCategoryPrice, billingMonth);
-      const defaultPrice = electricUtilitySetting?.price_scope === "category"
-        ? electricUtilitySetting.default_unit_price
-        : item.default_unit_price;
-      const unitPrice = resolvedUnitPrice(
-        contract,
-        item,
-        contractPrice,
-        defaultPrice,
-        unitPriceCalculations[item.asset_meter_sub_item_id]?.unit_price ?? null,
-      );
-      if (unitPrice == null) return itemTotals;
-      // 既存データでは分類共通の税区分が未設定でも、小分類に税込設定が保存されている。
-      // 税込小分類を税抜金額として誤集計しないよう、小分類の税込設定を優先する。
-      const taxMode = item.tax_mode === "inclusive"
-        ? "inclusive"
-        : contractItemPrice?.tax_mode
-          ?? contractCategoryPrice?.tax_mode
-          ?? (electricUtilitySetting?.price_scope === "category" ? electricUtilitySetting.default_tax_mode : item.tax_mode);
-      const exclusiveUnitPrice = taxMode === "inclusive"
-        ? exclusiveUnitPriceFromInclusive(Number(unitPrice))
-        : Number(unitPrice);
-      const amount = Math.ceil(usage * exclusiveUnitPrice);
-      return taxMode === "inclusive"
-        ? {
-          exclusive: itemTotals.exclusive + amount,
-          inclusive: itemTotals.inclusive + Math.ceil(usage * Number(unitPrice)),
-        }
-        : {
-          exclusive: itemTotals.exclusive + amount,
-          inclusive: itemTotals.inclusive + Math.round(amount * (1 + DEFAULT_CONSUMPTION_TAX_RATE)),
-        };
-    }, { exclusive: 0, inclusive: 0 });
-    return {
-      exclusive: totals.exclusive + basicExclusive + customAmounts.exclusive,
-      inclusive: totals.inclusive + basicInclusive + customAmounts.inclusive,
-    };
-  }, { exclusive: 0, inclusive: 0 });
   const recoveryAmountExcludingTax = subItemAmounts.reduce((sum, row) => sum + row.regularAmount
     + (row.currentFlag?.recoveryInclusion === "current" ? row.advanceAmount : 0) + row.priorAmount, 0);
   const includedAdvanceRecovery = Array.from(currentAdvanceByTenant.values()).filter((entry) => entry.flag.recoveryInclusion === "current")
     .reduce((sum, entry) => sum + entry.recovery, 0)
     + priorAdvanceRecovery.reduce((sum, entry) => sum + entry.amount, 0);
   const recoveryAmountIncludingTax = recoveryInclusiveMode === "use_calculated_inclusive"
-    ? recoveryAmounts.inclusive + Math.round(includedAdvanceRecovery * (1 + DEFAULT_CONSUMPTION_TAX_RATE))
+    ? subItemAmounts.reduce((sum, row) => sum + row.regularInclusiveAmount, 0)
+      + Math.round(includedAdvanceRecovery * (1 + DEFAULT_CONSUMPTION_TAX_RATE))
     : Math.round(recoveryAmountExcludingTax * (1 + DEFAULT_CONSUMPTION_TAX_RATE));
   const hotelAllocation = (() => {
     if (!hotelBuilding || !hotelDbLoaded) return null;
@@ -6455,9 +6443,20 @@ function SurchargeWorkspace({
     }, 500);
     return () => window.clearTimeout(timer);
   }, [assetId, billingMonth, evidenceLoaded, periodFrom, periodTo, purchaseInvoice, purchaseUsage, surcharge.asset_meter_surcharge_id, effectiveTenantUnitPriceExcludingTax, adjustedUnitPriceValue, carryShortfallForward, adjustmentShortfallExclusive, carriedShortfallExclusive, hotelBuilding, hotelAllocation?.hotelAmount, hotelAllocation?.hotelUsage]);
-  const rows = tenantRows.map(({ tenantContracts, usage, excluded }, index) => {
-    const detail = subItemAmounts[index];
-    const amount = detail.regularAmount + (detail.currentFlag?.surchargeInclusion === "current" ? detail.advanceAmount : 0);
+  const regularUsageFor = (row: (typeof tenantRows)[number]) => row.usage - (row.tenantContracts[0]?.contract?.tenant_id
+    && currentAdvanceByTenant.get(row.tenantContracts[0].contract.tenant_id)?.flag.surchargeInclusion === "current"
+    ? currentAdvanceByTenant.get(row.tenantContracts[0].contract.tenant_id)?.usage ?? 0 : 0);
+  const regularSurchargeAmountFor = (row: (typeof tenantRows)[number]) =>
+    calculateSurchargeCharge(row.billableUsage, effectiveTenantUnitPriceExcludingTax, row.excluded);
+  const advanceSurchargeAmountFor = (row: (typeof tenantRows)[number], usage: number) => {
+    const flag = currentAdvanceByTenant.get(row.tenantContracts[0]?.contract?.tenant_id ?? "")?.flag;
+    if (!flag || flag.surchargePriceMode === "none") return 0;
+    const price = flag.surchargePriceMode === "next" ? nextSurchargePrice : effectiveTenantUnitPriceExcludingTax;
+    return calculateSurchargeCharge(usage, price, row.excluded);
+  };
+  const rows = tenantRows.map(({ tenantContracts, excluded }, index) => {
+    const usage = regularUsageFor(tenantRows[index]);
+    const amount = regularSurchargeAmountFor(tenantRows[index]);
     const tenantId = surchargeTenantKey(tenantContracts[0]);
     const floor = Array.from(new Set(tenantContracts.map((row) => formatFloor(row.unit?.floor_label)))).join("・");
     const firstInTenant = index === 0 || surchargeTenantKey(tenantRows[index - 1].tenantContracts[0]) !== tenantId;
@@ -6477,9 +6476,8 @@ function SurchargeWorkspace({
     }
     const tenantUsage = tenantRows
       .slice(index, index + tenantRowSpan)
-      .reduce((sum, row) => sum + (row.excluded ? 0 : row.usage), 0);
-    const tenantAmount = subItemAmounts.slice(index, index + tenantRowSpan).reduce((sum, value) => sum
-      + value.regularAmount + (value.currentFlag?.surchargeInclusion === "current" ? value.advanceAmount : 0), 0);
+      .reduce((sum, row) => sum + (row.excluded ? 0 : regularUsageFor(row)), 0);
+    const tenantAmount = tenantRows.slice(index, index + tenantRowSpan).reduce((sum, row) => sum + regularSurchargeAmountFor(row), 0);
     return [
       ...leadingCells,
       excluded ? "—" : formatUsagePreservingFraction(usage, aggregationDigits),
@@ -6488,17 +6486,34 @@ function SurchargeWorkspace({
       firstInTenant ? mergedTableCell(formatYen(tenantAmount), tenantRowSpan) : skippedTableCell(),
     ];
   });
-  const totalDisplayedAmount = subItemAmounts.reduce((total, row) => total + row.regularAmount
-    + (row.currentFlag?.surchargeInclusion === "current" ? row.advanceAmount : 0), 0);
+  const totalDisplayedAmount = tenantRows.reduce((total, row) => total + regularSurchargeAmountFor(row), 0);
+  const totalDisplayedUsage = tenantRows.reduce((total, row) => total + (row.excluded ? 0 : regularUsageFor(row)), 0);
   const separatedAdvances = tenantRows.flatMap((row, index) => {
     const entry = currentAdvanceByTenant.get(row.tenantContracts[0]?.contract?.tenant_id ?? "");
-    return entry && entry.flag.surchargeInclusion !== "current" ? [{ ...row, entry, index }] : [];
+    return entry && currentAdvanceRows.some((amount) => amount.tenant_id === entry.flag.tenantId)
+      && row.tenantContracts.some((contract) => allMeters.some((meter) => meter.advanceBilling?.contractUnitId === contract.lease_contract_unit_id))
+      ? [{ ...row, entry, usage: advanceUsageFor(row.tenantContracts), index }] : [];
   });
-  const separatedRows = separatedAdvances.map(({ tenantContracts, entry, index }) => {
-    const amount = subItemAmounts[index].advanceAmount;
-    return [billingGroupTenantName(tenantContracts[0]), Array.from(new Set(tenantContracts.map((row) => formatFloor(row.unit?.floor_label)))).join("・"),
+  const separatedRows = separatedAdvances.map(({ tenantContracts, usage, index }, sectionIndex) => {
+    const amount = advanceSurchargeAmountFor(tenantRows[index], usage);
+    const tenantId = surchargeTenantKey(tenantContracts[0]);
+    const floor = Array.from(new Set(tenantContracts.map((row) => formatFloor(row.unit?.floor_label)))).join("・");
+    const firstInTenant = sectionIndex === 0 || surchargeTenantKey(separatedAdvances[sectionIndex - 1].tenantContracts[0]) !== tenantId;
+    let tenantRowSpan = 1;
+    while (sectionIndex + tenantRowSpan < separatedAdvances.length && surchargeTenantKey(separatedAdvances[sectionIndex + tenantRowSpan].tenantContracts[0]) === tenantId) tenantRowSpan++;
+    const firstOnFloor = firstInTenant || Array.from(new Set(separatedAdvances[sectionIndex - 1].tenantContracts.map((row) => formatFloor(row.unit?.floor_label)))).join("・") !== floor;
+    let floorRowSpan = 1;
+    while (sectionIndex + floorRowSpan < separatedAdvances.length && surchargeTenantKey(separatedAdvances[sectionIndex + floorRowSpan].tenantContracts[0]) === tenantId
+      && Array.from(new Set(separatedAdvances[sectionIndex + floorRowSpan].tenantContracts.map((row) => formatFloor(row.unit?.floor_label)))).join("・") === floor) floorRowSpan++;
+    const leading = [firstInTenant ? mergedTableCell(billingGroupTenantName(tenantContracts[0]), tenantRowSpan) : skippedTableCell(),
+      firstOnFloor ? mergedTableCell(floor, floorRowSpan) : skippedTableCell(),
       tenantContracts.map((row) => row.unit?.unit_name || row.unit?.unit_code).filter(Boolean).join("・") || "—",
-      formatUsagePreservingFraction(entry.usage, aggregationDigits), formatYen(amount)];
+      formatUsagePreservingFraction(usage, aggregationDigits), formatYen(amount)];
+    const tenantUsage = separatedAdvances.slice(sectionIndex, sectionIndex + tenantRowSpan).reduce((sum, row) => sum + row.usage, 0);
+    const tenantAmount = separatedAdvances.slice(sectionIndex, sectionIndex + tenantRowSpan).reduce((sum, row) => sum + advanceSurchargeAmountFor(tenantRows[row.index], row.usage), 0);
+    return calculationScope === "unit" ? [...leading,
+      firstInTenant ? mergedTableCell(formatUsagePreservingFraction(tenantUsage, aggregationDigits), tenantRowSpan) : skippedTableCell(),
+      firstInTenant ? mergedTableCell(formatYen(tenantAmount), tenantRowSpan) : skippedTableCell()] : leading;
   });
 
   return (
@@ -6522,18 +6537,30 @@ function SurchargeWorkspace({
                 "合計",
                 "",
                 "",
-                formatUsagePreservingFraction(recoveryUsage, aggregationDigits),
+                formatUsagePreservingFraction(totalDisplayedUsage, aggregationDigits),
                 formatYen(totalDisplayedAmount),
-                formatUsagePreservingFraction(recoveryUsage, aggregationDigits),
+                formatUsagePreservingFraction(totalDisplayedUsage, aggregationDigits),
                 formatYen(totalDisplayedAmount),
               ]
-            : ["合計", "", "", formatUsagePreservingFraction(recoveryUsage, aggregationDigits), formatYen(totalDisplayedAmount)]}
+            : ["合計", "", "", formatUsagePreservingFraction(totalDisplayedUsage, aggregationDigits), formatYen(totalDisplayedAmount)]}
         />
       </div>
       {separatedRows.length > 0 && <div className="workspace-table-card">
         <h3>前倒し分</h3>
-        <DataTable headers={["テナント名", "階数", "区画", "使用量", "金額"]} rows={separatedRows}
-          totalRow={["合計", "", "", formatUsagePreservingFraction(separatedAdvances.reduce((sum, row) => sum + row.entry.usage, 0), aggregationDigits), formatYen(separatedAdvances.reduce((sum, row) => sum + subItemAmounts[row.index].advanceAmount, 0))]} />
+        <DataTable
+          headers={calculationScope === "unit"
+            ? ["テナント名", "階数", "区画", "使用量", "金額", "使用量", "金額"]
+            : ["テナント名", "階数", "区画", "使用量", "金額"]}
+          groupedHeaders={calculationScope === "unit" ? {
+            leadingCount: 3,
+            groups: ["区画ごと", "テナント合計"],
+            spans: [2, 2],
+            subheaders: ["使用量", "金額", "使用量", "金額"],
+          } : undefined}
+          rows={separatedRows}
+          totalRow={calculationScope === "unit"
+            ? ["合計", "", "", formatUsagePreservingFraction(separatedAdvances.reduce((sum, row) => sum + row.usage, 0), aggregationDigits), formatYen(separatedAdvances.reduce((sum, row) => sum + advanceSurchargeAmountFor(tenantRows[row.index], row.usage), 0)), formatUsagePreservingFraction(separatedAdvances.reduce((sum, row) => sum + row.usage, 0), aggregationDigits), formatYen(separatedAdvances.reduce((sum, row) => sum + advanceSurchargeAmountFor(tenantRows[row.index], row.usage), 0))]
+            : ["合計", "", "", formatUsagePreservingFraction(separatedAdvances.reduce((sum, row) => sum + row.usage, 0), aggregationDigits), formatYen(separatedAdvances.reduce((sum, row) => sum + advanceSurchargeAmountFor(tenantRows[row.index], row.usage), 0))]} />
       </div>}
       </div>
       <aside className="evidence-panel">
@@ -7156,16 +7183,21 @@ function ResizableTable({ children, className, storageKey, columnGroups, storage
     try {
       const saved = JSON.parse(localStorage.getItem(persistenceKey) ?? "null") as { groupWidths?: Record<string, number> } | null;
       const columns = Array.from(table.querySelectorAll<HTMLTableColElement>("colgroup col"));
+      const firstLinkedTable = Array.from(document.querySelectorAll<HTMLTableElement>("table[data-column-persistence-key]"))
+        .find((candidate) => candidate.dataset.columnPersistenceKey === persistenceKey);
+      const linkedColumns = firstLinkedTable && firstLinkedTable !== table
+        ? Array.from(firstLinkedTable.querySelectorAll<HTMLTableColElement>("colgroup col")) : [];
       const availableWidth = Math.max(880, table.parentElement?.getBoundingClientRect().width ?? 0, table.scrollWidth);
       const defaultColumnWidth = Math.max(72, availableWidth / Math.max(1, columns.length));
-      columns.forEach((column) => {
+      columns.forEach((column, index) => {
         const group = column.dataset.columnGroup ?? "";
-        const width = saved?.groupWidths?.[group] ?? defaultColumnWidth;
+        const linkedWidth = Number.parseFloat(linkedColumns[index]?.style.width ?? "");
+        const width = saved?.groupWidths?.[group] ?? (Number.isFinite(linkedWidth) ? linkedWidth : defaultColumnWidth);
         column.style.width = `${width}px`;
       });
       const linkedTableWidth = columns.reduce((sum, column) => sum + (Number.parseFloat(column.style.width) || defaultColumnWidth), 0);
       if (linkedTableWidth) {
-        const width = Math.max(availableWidth, linkedTableWidth);
+        const width = linkedColumns.length ? linkedTableWidth : Math.max(availableWidth, linkedTableWidth);
         table.style.width = `${width}px`;
         table.style.minWidth = `${width}px`;
         table.style.maxWidth = `${width}px`;
@@ -7189,9 +7221,9 @@ function ResizableTable({ children, className, storageKey, columnGroups, storage
     const syncLinkedColumnWidth = (width: number) => {
       document.querySelectorAll<HTMLTableElement>("table[data-column-persistence-key]").forEach((linkedTable) => {
         if (linkedTable === tableRef.current || linkedTable.dataset.columnPersistenceKey !== persistenceKey) return;
-        const column = linkedTable.querySelector<HTMLTableColElement>(`colgroup col[data-column-group="${columnGroup}"]`);
-        if (!column) return;
-        column.style.width = `${width}px`;
+        const linkedGroupColumns = linkedTable.querySelectorAll<HTMLTableColElement>(`colgroup col[data-column-group="${columnGroup}"]`);
+        if (!linkedGroupColumns.length) return;
+        linkedGroupColumns.forEach((column) => { column.style.width = `${width}px`; });
         const tableWidth = Array.from(linkedTable.querySelectorAll<HTMLTableColElement>("colgroup col"))
           .reduce((sum, item) => sum + (Number.parseFloat(item.style.width) || item.getBoundingClientRect().width), 0);
         linkedTable.style.width = `${tableWidth}px`;
