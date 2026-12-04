@@ -52,3 +52,33 @@ export function splitMeterReading(
   segments.push({ start, end: period.end, label: `※${shortDate(start)}～`, previousReading: mode === "reading" ? previous : null, currentReading: mode === "reading" ? currentReading : null, usage: mode === "reading" ? lastUsage! : currentReading! });
   return segments;
 }
+
+// 交換で指針がリセットされた区間は、旧メーターと新メーターを別々に検証する。
+export function validateReadingBreaksAcrossExchange(
+  period: { start: string; end: string }, previousReading: number | null, currentReading: number | null,
+  breaks: TurnoverBreak[], exchange: { date: string; removed: number | null; installed: number | null } | null,
+) {
+  if (!exchange || exchange.date <= period.start || exchange.date > period.end) {
+    splitMeterReading('reading', period, previousReading, currentReading, breaks);
+    return;
+  }
+  const sorted = [...breaks].sort((left, right) => left.date.localeCompare(right.date));
+  if (new Set(sorted.map((row) => row.date)).size !== sorted.length) throw new Error('中間検針日が重複しています。');
+  let start = period.start;
+  let previous = previousReading;
+  for (let index = 0; index <= sorted.length; index += 1) {
+    const final = index === sorted.length;
+    const date = final ? period.end : sorted[index].date;
+    const reading = final ? currentReading : sorted[index].reading;
+    if (!final && (date < start || date >= period.end)) throw new Error('中間検針日は請求期間の途中にしてください。');
+    if (previous == null || reading == null || !Number.isFinite(reading)) throw new Error('前月・中間・当月の検針値を入力してください。');
+    if (exchange.date >= start && exchange.date <= date) {
+      if (exchange.removed == null || exchange.installed == null) throw new Error('交換前後の指針を入力してください。');
+      if (exchange.removed < previous || reading < exchange.installed) throw new Error('交換前後の指針を確認してください。');
+    } else if (reading < previous) {
+      throw new Error(final ? '当月検針値は中間検針値以上で入力してください。' : '中間検針値は前月検針値以上で入力してください。');
+    }
+    previous = reading;
+    start = addDay(date);
+  }
+}

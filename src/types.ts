@@ -111,7 +111,21 @@ export type ContractUnit = {
   }>;
 };
 
+export type TenantAdvanceBilling = {
+  tenantId: string;
+  billingMonth: string;
+  terminationDate: string;
+  surchargeInclusion: "current" | "next" | "none";
+  recoveryInclusion: "current" | "next" | "none";
+  surchargePriceMode: "current" | "next" | "none";
+};
+
 export type MeterReadingRow = {
+  priorAdvanceUsage?: number | null;
+  advanceBilling?: { billingMonth: string; contractUnitId: string; regularEnd: string; advanceEnd: string } | null;
+  previousAdvanceEnd?: string | null;
+  exchangePart?: { originalMeterId: string; side: "old" | "new"; date: string };
+  exchanges?: Array<{ date: string; oldName: string; newName: string }>;
   turnoverPart?: { originalMeterId: string; index: number; start: string; end: string; boundary: string | null };
   turnoverBreaks?: Array<{ date: string; reading: number | null; usage: number | null }>;
   asset_meter_id: string;
@@ -182,6 +196,8 @@ export type MeterReadingRow = {
     usage_amount: number | null;
     previous_reading: number | null;
     current_reading: number | null;
+    exchange_removed_reading?: number | null;
+    exchange_installed_reading?: number | null;
   } | null;
   periodEntries?: Array<{
     service_month: string;
@@ -309,6 +325,7 @@ export type BillingLineItem = {
 };
 
 export type ConfirmedMeterAmount = {
+  is_advance?: boolean;
   settlement_lease_contract_unit_id?: string | null;
   meter_reading_contract_id: string | null;
   tenant_id: string;

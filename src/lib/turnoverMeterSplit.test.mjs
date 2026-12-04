@@ -1,6 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { splitMeterReading, turnoverBoundary } from './turnoverMeterSplit.ts';
+import { splitMeterReading, turnoverBoundary, validateReadingBreaksAcrossExchange } from './turnoverMeterSplit.ts';
+
+test('交換前の大きな指針と前倒し境界の新指針を直接比較しない', () => {
+  const period = { start: '2026-10-22', end: '2026-11-30' };
+  const breaks = [{ date: '2026-11-24', reading: 133, usage: null }];
+  const exchange = { date: '2026-10-31', removed: 60896, installed: 0 };
+  assert.doesNotThrow(() => validateReadingBreaksAcrossExchange(period, 60796, 147, breaks, exchange));
+  assert.throws(() => validateReadingBreaksAcrossExchange(period, 60796, 120, breaks, exchange), /当月検針値/);
+  assert.throws(() => validateReadingBreaksAcrossExchange(period, 60796, 147, breaks, { ...exchange, removed: 60700 }), /交換前後の指針/);
+});
 
 test('入居日を境界に指針を2区間へ分け、後半の前月指針を中間指針にする', () => {
   const date = turnoverBoundary('2026-11-20', 'move_in');

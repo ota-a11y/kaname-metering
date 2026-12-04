@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $cli = Join-Path $root '.tmp-runtime/kaname-latest/node_modules/.bin/supabase.cmd'
 $env:KANAMETER_DIR = ($root -replace '\\','/')

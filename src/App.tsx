@@ -113,6 +113,7 @@ export function App() {
 }
 
 function Login({ profile }: { profile: UserProfile | null }) {
+  const localTestAuth = import.meta.env.DEV && import.meta.env.VITE_TEST_AUTH === "true";
   const [testEmail, setTestEmail] = useState("tester@local.test");
   const [testPassword, setTestPassword] = useState("");
   const [error, setError] = useState(() =>
@@ -164,9 +165,11 @@ function Login({ profile }: { profile: UserProfile | null }) {
       <section className="login-form">
         <div className="login-form-content">
           <p className="eyebrow">SIGN IN</p>
-          <h2>KANAMEアカウントでログイン</h2>
+          <h2>{localTestAuth ? "ローカル検証用ログイン" : "KANAMEアカウントでログイン"}</h2>
           <p className="muted">
-            KANAMEと同じGoogle Workspaceアカウントを使用します。
+            {localTestAuth
+              ? "本番データのコピーを使う検証環境です。下のテスト用アカウントでログインしてください。"
+              : "KANAMEと同じGoogle Workspaceアカウントを使用します。"}
           </p>
           {error && <p className="error">{error}</p>}
           {profile && !canAccessMetering(profile) && (
@@ -174,10 +177,10 @@ function Login({ profile }: { profile: UserProfile | null }) {
               このアカウントは検針アプリを利用できません。
             </p>
           )}
-          <button className="primary google-login" type="button" onClick={() => void signInWithGoogle()} disabled={submitting}>
+          {!localTestAuth && <button className="primary google-login" type="button" onClick={() => void signInWithGoogle()} disabled={submitting}>
             {submitting ? "Googleへ接続中…" : <><GoogleMark />Googleアカウントでログイン</>}
-          </button>
-          {import.meta.env.DEV && import.meta.env.VITE_TEST_AUTH === "true" && (
+          </button>}
+          {localTestAuth && (
             <form onSubmit={async (event) => {
               event.preventDefault();
               setSubmitting(true);
@@ -192,7 +195,7 @@ function Login({ profile }: { profile: UserProfile | null }) {
               <button className="primary" type="submit" disabled={submitting}>ログイン</button>
             </form>
           )}
-          <p className="login-note">@sk-housing.jp のGoogle Workspaceアカウントをご利用ください。</p>
+          {!localTestAuth && <p className="login-note">@sk-housing.jp のGoogle Workspaceアカウントをご利用ください。</p>}
         </div>
       </section>
     </main>

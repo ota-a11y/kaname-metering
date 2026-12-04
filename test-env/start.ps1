@@ -1,11 +1,11 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $cli = Join-Path $root '.tmp-runtime/kaname-latest/node_modules/.bin/supabase.cmd'
 $project = Join-Path $root 'test-env/generated'
-if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw 'Docker Desktop をインストールして起動してください。' }
+if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw 'Docker CLI が見つかりません。Docker Engine が利用可能な環境を用意してください。' }
 if (-not (Test-Path $cli)) { throw 'KANAME main worktree で npm ci を実行してください。' }
 docker info --format '{{.ServerVersion}}' | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'Docker Engine に接続できません。Docker Desktop を起動してください。' }
+if ($LASTEXITCODE -ne 0) { throw 'Docker Engine に接続できません。Docker ランタイムと docker context を確認してください。' }
 node (Join-Path $PSScriptRoot 'prepare.mjs')
 if ($LASTEXITCODE -ne 0) { throw '検証環境の生成に失敗しました。' }
 Push-Location $project

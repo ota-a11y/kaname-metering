@@ -9,6 +9,7 @@ import {
   createMeterTag,
   createMeter,
   createOrReuseMeter,
+  exchangeMeter,
   deleteMeter,
   deleteMeterTag,
   loadAssetUtilitySettings,
@@ -21,6 +22,7 @@ import {
   loadMeteringConfiguration,
   loadMeterManagement,
   loadMeterReadings,
+  loadTenantAdvanceBilling,
   loadMonthlyFixedCharges,
   loadMeterUnitPriceCalculations,
   loadPreviousMeterUnitPriceAdjustments,
@@ -38,6 +40,8 @@ import {
   saveMeterName,
   saveMeterTag,
   saveMeterReading,
+  saveExchangeReadings,
+  setTenantAdvanceBilling,
   saveTurnoverMeterBreak,
   saveMeterPeriodReading,
   saveMeterReadingDate,
@@ -70,7 +74,10 @@ import { allocationRatioValue, calculateMonthAllocation, calculateMonthAllocatio
 import { contractBasicChargeAmount, isBasicChargeBillable, prorateUtilityFixedAmount } from "../lib/basicCharge";
 import { annualFixedChargeActive } from "../lib/annualFixedCharge";
 import { surchargeAdjustmentShortfallExclusive } from "../lib/surchargeAdjustment";
-import { splitMeterReading, turnoverBoundary } from "../lib/turnoverMeterSplit";
+import { splitMeterReading, turnoverBoundary, validateReadingBreaksAcrossExchange } from "../lib/turnoverMeterSplit";
+import { advanceEligible, effectiveMeterPeriod as resolveMeterPeriod, splitAdvanceMeter } from "../lib/meterLifecycle";
+import { withPreviousTenantAdvanceEnds } from "../lib/tenantAdvancePeriod";
+import { contractsForBillingPeriod } from "../lib/billingPeriodContracts";
 import { contractOccupancyDates, contractOccupiesUnitAt, turnoverOwnerForDate } from "../lib/turnoverContract";
 import { settlementBillingGroupKey, settlementConfirmedGroupKey } from '../lib/settlementBilling';
 import { groupUsageByRoundingPolicy, roundAllocationResult, roundToDigits } from '../lib/usageAggregation';
@@ -91,6 +98,7 @@ import type {
   MeterTag,
   MeterUnitPriceCalculation,
   MeterUnitOption,
+  TenantAdvanceBilling,
   TaxMode,
   UserProfile,
   UtilityCategory,
@@ -174,36 +182,6 @@ function isUtilityBillingMonth(setting: AssetUtilitySetting | undefined, billing
   return setting?.billing_frequency === "odd" ? month % 2 === 1
     : setting?.billing_frequency === "even" ? month % 2 === 0
       : true;
-}
-
-function contractsForBillingPeriod(contracts: ContractUnit[], periodStart: string, periodEnd: string) {
-  const contractOrder = new Map(contracts.map((contract, index) => [contract.lease_contract_unit_id, index]));
-  const matching = contracts
-    .filter((contract) => {
-      const periods = contract.member_periods?.length
-        ? contract.member_periods
-        : [{
-            start: contract.lease_start_date ?? contract.contract?.contract_start_date ?? null,
-            end: contract.lease_end_date ?? contract.contract?.actual_end_date ?? contract.contract?.contract_end_date ?? null,
-          }];
-      return periods.some((period) =>
-        (!period.start || period.start <= periodEnd) && (!period.end || period.end >= periodStart),
-      );
-    })
-    .sort((left, right) =>
-      (right.lease_start_date ?? right.contract?.contract_start_date ?? "")
-        .localeCompare(left.lease_start_date ?? left.contract?.contract_start_date ?? ""),
-    );
-  const latestByUnit = new Map<string, ContractUnit>();
-  for (const contract of matching) {
-    const unitKey = `${contract.unit?.floor_label ?? ""}\u0000${contract.unit?.unit_code.trim().toLowerCase() ?? contract.lease_contract_unit_id}`;
-    if (!latestByUnit.has(unitKey)) latestByUnit.set(unitKey, contract);
-  }
-  return Array.from(latestByUnit.values()).sort(
-    (left, right) =>
-      (contractOrder.get(left.lease_contract_unit_id) ?? Number.MAX_SAFE_INTEGER) -
-      (contractOrder.get(right.lease_contract_unit_id) ?? Number.MAX_SAFE_INTEGER),
-  );
 }
 
 function contractUnitPriceForBillingMonth(
@@ -439,7 +417,7 @@ function buildConfirmedMeterAmounts({
         const splitMonthly = categoryFrequency !== "monthly" && item.invoice_display_unit === "monthly_lines";
         const targetMonths: Array<string | null> = splitMonthly ? billingServiceMonths(billingMonth, item.monthly_period_start_offset) : [null];
         targetMonths.forEach((serviceMonth, monthIndex) => {
-          const calculationMeters = serviceMonth == null ? meters : meters.map((meter) => {
+          const calculationMeters: MeterReadingRow[] = serviceMonth == null ? meters : meters.map((meter) => {
             const periodEntry = meter.periodEntries?.find((entry) => entry.service_month.slice(0, 7) === serviceMonth);
             return { ...meter, entry: periodEntry ? { usage_amount: periodEntry.usage_amount, previous_reading: periodEntry.previous_reading, current_reading: periodEntry.current_reading } : null };
           });
@@ -448,30 +426,43 @@ function buildConfirmedMeterAmounts({
             if (meter.is_allocation_source || isCombinedAllocationSource(meter, calculationMeters)) return [];
             const totalUsage = unroundedMeterUsage(meter, calculationMeters, storedMeterUsage);
             return meter.assignments.flatMap((assignment) => {
-              const hasTurnoverBreak = (meter.turnoverBreaks ?? []).some((row) => row.date >= itemPeriod.start && row.date < itemPeriod.end);
+              const meterPeriod = effectiveMeterPeriod(meter, itemPeriod);
+              const turnoverDates = new Set(turnoverDatesForMeter(meter, eligibleContracts, itemPeriod));
+              const hasTurnoverBreak = (meter.turnoverBreaks ?? []).some((row) => turnoverDates.has(row.date));
               const contract = hasTurnoverBreak
                 ? contractByUnitId.get(assignment.unit_id)
                 : assignment.tenant_id
                   ? billableContracts.find((candidate) => candidate.contract?.tenant_id === assignment.tenant_id)
-                  : contractByUnitId.get(assignment.unit_id);
+                  : (meter.previousAdvanceEnd && meterPeriod.start !== itemPeriod.start ? turnoverOwnerForDate(billableContracts, assignment.unit_id, meterPeriod.start) : contractByUnitId.get(assignment.unit_id));
               if (!contract) return [];
               const price = priceFor(contract, item);
               const usage = isAllocationDisplayParent(meter)
                 ? allocatedMeterUsage(meter, assignment.unit_id, calculationMeters, totalUsage)
                 : totalUsage * meterAllocationShare(meter, assignment.unit_id, calculationMeters);
-              const breaks = (meter.turnoverBreaks ?? []).filter((row) => row.date >= itemPeriod.start && row.date < itemPeriod.end);
+              const breaks = (meter.turnoverBreaks ?? []).filter((row) => row.date >= meterPeriod.start && row.date < meterPeriod.end);
               const mode = effectiveInputMode(meter);
               const finalValue = mode === "reading"
                 ? meter.entry?.current_reading ?? null
                 : meter.entry?.usage_amount == null ? null : Number(meter.entry.usage_amount) - breaks.reduce((sum, row) => sum + Number(row.usage ?? 0), 0);
-              const segments = breaks.length
-                ? splitMeterReading(mode, itemPeriod, meter.entry?.previous_reading ?? null, finalValue, breaks)
+              const exchange = (meter.exchanges ?? []).find((row) => row.date > itemPeriod.start && row.date <= itemPeriod.end);
+              const segments = breaks.length && !exchange
+                ? splitMeterReading(mode, meterPeriod, meter.entry?.previous_reading ?? null, finalValue, breaks)
                 : [];
               const ownedSegments = segments.map((segment, index) => ({ segment, index })).filter(({ segment }) => {
                 const owner = turnoverOwnerForDate(eligibleContracts, assignment.unit_id, segment.start);
                 return owner?.lease_contract_unit_id === contract.lease_contract_unit_id;
               });
-              const values = segments.length
+              const usageBreak = exchange ? meter.turnoverBreaks?.find((row) => row.date === exchange.date) : null;
+              const oldUsage = mode === "usage" ? usageBreak?.usage ?? null
+                : meter.entry?.exchange_removed_reading != null && meter.entry.previous_reading != null
+                  ? Number(meter.entry.exchange_removed_reading) - Number(meter.entry.previous_reading) : null;
+              const newUsage = mode === "usage" ? oldUsage == null || meter.entry?.usage_amount == null ? null : Number(meter.entry.usage_amount) - oldUsage
+                : meter.entry?.current_reading != null && meter.entry.exchange_installed_reading != null
+                  ? Number(meter.entry.current_reading) - Number(meter.entry.exchange_installed_reading) : null;
+              const values = exchange && oldUsage != null && newUsage != null
+                ? [{ usage: totalUsage ? usage * oldUsage / totalUsage : 0, segmentLabel: `${exchange.oldName} ～${exchange.date}`, segmentIndex: 1 },
+                  { usage: totalUsage ? usage * newUsage / totalUsage : 0, segmentLabel: `${exchange.newName} ${exchange.date}～`, segmentIndex: 2 }]
+                : segments.length
                 ? ownedSegments.map(({ segment, index }) => ({ usage: totalUsage ? usage * segment.usage / totalUsage : 0, segmentLabel: segment.label, segmentIndex: index + 1 }))
                 : [{ usage, segmentLabel: "", segmentIndex: 1 }];
               return values.map((part) => ({
@@ -581,6 +572,42 @@ function buildConfirmedMeterAmounts({
     }
   }
   return rows;
+}
+
+function buildMeterAmountSections(
+  args: Parameters<typeof buildConfirmedMeterAmounts>[0],
+  advances: TenantAdvanceBilling[],
+  nextSurchargePrices: Record<string, number> = {},
+): { regular: ConfirmedMeterAmount[]; advance: ConfirmedMeterAmount[] } {
+  const splits = args.meters.map((meter) => splitAdvanceMeter(meter, args.chargePeriods?.[meter.subItem.asset_meter_sub_item_id]));
+  const regular = buildConfirmedMeterAmounts({ ...args, meters: splits.map((part) => part.regular) });
+  const advance: ConfirmedMeterAmount[] = [];
+  const nextDay = (date: string) => new Date(Date.parse(`${date}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+  const fallbackEnd = new Date(Date.UTC(Number(args.billingMonth.slice(0, 4)), Number(args.billingMonth.slice(5, 7)), 0)).toISOString().slice(0, 10);
+  for (const flag of advances.filter((row) => row.billingMonth === args.billingMonth)) {
+    const tenantContracts = args.contracts.filter((contract) => contract.contract?.tenant_id === flag.tenantId);
+    if (!tenantContracts.length) continue;
+    const eligibleItems = args.subItems.filter((item) => (args.chargePeriods?.[item.asset_meter_sub_item_id]?.end ?? fallbackEnd) < flag.terminationDate);
+    if (!eligibleItems.length) continue;
+    const itemPeriods = Object.fromEntries(eligibleItems.map((item) => {
+      const regularEnd = args.chargePeriods?.[item.asset_meter_sub_item_id]?.end ?? fallbackEnd;
+      return [item.asset_meter_sub_item_id, { start: nextDay(regularEnd), end: flag.terminationDate }];
+    }));
+    const tenantUnitIds = new Set(tenantContracts.map((contract) => contract.lease_contract_unit_id));
+    // splitAdvanceMeter clears the current flag; use the original meter's contract unit to select the tenant.
+    const selectedMeters = splits.flatMap((part, index) => args.meters[index].advanceBilling?.contractUnitId
+      && tenantUnitIds.has(args.meters[index].advanceBilling!.contractUnitId) && part.advance ? [part.advance] : []);
+    const rows = buildConfirmedMeterAmounts({ ...args, contracts: tenantContracts, meters: selectedMeters,
+      surcharges: flag.surchargePriceMode === "none" ? [] : args.surcharges,
+      surchargePrices: flag.surchargePriceMode === "next" ? nextSurchargePrices : args.surchargePrices,
+      subItems: eligibleItems, chargePeriods: itemPeriods,
+      utilitySettings: args.utilitySettings.map((setting) => ({ ...setting, billing_frequency: "monthly" })),
+      categorySettings: args.categorySettings.map((setting) => ({ ...setting,
+        is_basic_billable: setting.is_basic_billable && eligibleItems.some((item) => item.category === setting.category && item.sub_item_kind === "basic") })) });
+    advance.push(...rows.map((row) => ({ ...row, is_advance: true,
+      source_name: `【前倒し】${row.source_name}`.slice(0, 100), line_sequence: (row.line_sequence ?? 1) + 20 })));
+  }
+  return { regular, advance };
 }
 
 function allocationDeductionAmount(
@@ -939,7 +966,11 @@ export function KanameterWorkspacePage({
   const [contracts, setContracts] = useState<ContractUnit[]>([]);
   const [meters, setMeters] = useState<MeterReadingRow[]>([]);
   const [summaryMeters, setSummaryMeters] = useState<MeterReadingRow[]>([]);
+  const [tenantAdvances, setTenantAdvances] = useState<TenantAdvanceBilling[]>([]);
+  const [advanceDialog, setAdvanceDialog] = useState<{ contract: ContractUnit; surchargeInclusion: TenantAdvanceBilling["surchargeInclusion"]; recoveryInclusion: TenantAdvanceBilling["recoveryInclusion"]; surchargePriceMode: TenantAdvanceBilling["surchargePriceMode"] } | null>(null);
+  const [advanceSaving, setAdvanceSaving] = useState(false);
   const [summarySurchargePrices, setSummarySurchargePrices] = useState<Record<string, number>>({});
+  const [nextSummarySurchargePrices, setNextSummarySurchargePrices] = useState<Record<string, number>>({});
   const [managedMeters, setManagedMeters] = useState<MeterReadingRow[]>([]);
   const [meterTags, setMeterTags] = useState<MeterTag[]>([]);
   const [meterTagFilter, setMeterTagFilter] = useState("");
@@ -953,6 +984,7 @@ export function KanameterWorkspacePage({
   const [utilityTariff, setUtilityTariff] = useState<UtilityTariffVersion | null>(null);
   const [values, setValues] = useState<Record<string, string>>({});
   const [turnoverDrafts, setTurnoverDrafts] = useState<Record<string, Record<string, string>>>({});
+  const [exchangeReadingDrafts, setExchangeReadingDrafts] = useState<Record<string, Record<string, string>>>({});
   const [monthlyFixedCharges, setMonthlyFixedCharges] = useState<Record<string, number>>({});
   const [annualFixedMonths, setAnnualFixedMonths] = useState<Record<string, number>>({});
   const [calculatedAllocationCharges, setCalculatedAllocationCharges] = useState<Record<string, number>>({});
@@ -1001,6 +1033,15 @@ export function KanameterWorkspacePage({
   useEffect(() => {
     setMeterTagFilter("");
   }, [assetId]);
+
+  useEffect(() => {
+    setExchangeReadingDrafts({});
+  }, [assetId, billingMonth]);
+
+  useEffect(() => {
+    if (!assetId) return;
+    void loadTenantAdvanceBilling(supabase!, assetId, billingMonth).then(setTenantAdvances).catch((reason: Error) => setError(reason.message));
+  }, [assetId, billingMonth]);
 
   useEffect(() => {
     if (!assetId) return;
@@ -1221,14 +1262,23 @@ export function KanameterWorkspacePage({
         surchargeId: surcharge.asset_meter_surcharge_id,
         evidence: await loadSurchargeEvidence(supabase!, assetId, billingMonth, surcharge.asset_meter_surcharge_id),
       }))),
+      Promise.all(surcharges.map(async (surcharge) => {
+        const nextMonth = new Date(Date.UTC(Number(billingMonth.slice(0, 4)), Number(billingMonth.slice(5, 7)), 1)).toISOString().slice(0, 7);
+        return { surchargeId: surcharge.asset_meter_surcharge_id, nextMonth,
+          evidence: await loadSurchargeEvidence(supabase!, assetId, nextMonth, surcharge.asset_meter_surcharge_id) };
+      })),
     ])
-      .then(([results, surchargeRows]) => {
+      .then(([results, surchargeRows, nextSurchargeRows]) => {
         setSummaryMeters(results.flatMap((result) => result.rows));
         setSummarySurchargePrices(Object.fromEntries(surchargeRows.flatMap(({ surchargeId, evidence }) => {
           const storedPrice = loadStoredSurchargeUnitPrice(assetId, billingMonth, surchargeId);
           const savedPrice = storedPrice ?? (evidence?.unit_price == null ? null : Number(evidence.unit_price));
           const price = savedPrice == null || !Number.isFinite(savedPrice) ? null : Math.max(0, savedPrice);
           return price == null ? [] : [[surchargeId, price]];
+        })));
+        setNextSummarySurchargePrices(Object.fromEntries(nextSurchargeRows.map(({ surchargeId, nextMonth, evidence }) => {
+          const price = loadStoredSurchargeUnitPrice(assetId, nextMonth, surchargeId) ?? Number(evidence?.unit_price ?? 0);
+          return [surchargeId, Number.isFinite(price) ? Math.max(0, price) : 0];
         })));
       })
       .catch((reason: Error) => setError(reason.message))
@@ -1394,24 +1444,27 @@ export function KanameterWorkspacePage({
         loadMeterUnitPriceCalculations(supabase!, assetId, billingMonth),
         loadContractUnits(supabase!, assetId, billingMonth),
       ]);
-      const freshMeters = readingResults.flatMap((result) => result.rows);
+      const freshMeters = withPreviousTenantAdvanceEnds(readingResults.flatMap((result) => result.rows), freshContracts, tenantAdvances, billingMonth);
       const monthStart = `${billingMonth}-01`;
       const monthEnd = new Date(Date.UTC(Number(billingMonth.slice(0, 4)), Number(billingMonth.slice(5, 7)), 0)).toISOString().slice(0, 10);
-      const chargePeriods = Object.fromEntries(subItems.flatMap((item) => {
-        const pattern = periodPatterns.find((candidate) => candidate.billing_period_pattern_id === item.billing_period_pattern_id);
-        if (!pattern) return [];
-        const previousMonth = new Date(Date.UTC(Number(billingMonth.slice(0, 4)), Number(billingMonth.slice(5, 7)) - 1 - comparisonMonthOffsetFor(item.category), 1)).toISOString().slice(0, 7);
-        const range = billingPeriodRange(billingMonth, pattern,
-          meterDateForMonth(billingMonth, item.category, item.asset_meter_date_setting_id),
-          meterDateForMonth(previousMonth, item.category, item.asset_meter_date_setting_id));
-        if (!range) return [];
-        const iso = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-        return [[item.asset_meter_sub_item_id, { start: iso(range.start), end: iso(range.end) }]];
-      })) as Record<string, { start: string; end: string }>;
-      const splitUnitIds = new Set<string>();
-      const splitPeriods: Array<{ start: string; end: string }> = [];
+      const chargePeriods = allChargePeriods;
+      for (const meter of freshMeters) {
+        const period = effectiveMeterPeriod(meter, chargePeriods[meter.subItem.asset_meter_sub_item_id] ?? { start: monthStart, end: monthEnd });
+        const exchanges = (meter.exchanges ?? []).filter((row) => row.date > period.start && row.date <= period.end);
+        if (!exchanges.length) continue;
+        const otherTurnoverDates = turnoverDatesForMeter(meter, freshContracts, period)
+          .filter((date) => date !== meter.advanceBilling?.regularEnd);
+        if (exchanges.length > 1 || meter.parent_meter_id || meter.child_meter_ids.length || meter.assignments.length !== 1 || otherTurnoverDates.length) {
+          throw new Error(`${meter.meter_code}のメーター交換は同じ期間の複数交換・入退去分割・親子メーター・複数区画に対応していません。`);
+        }
+        if (effectiveInputMode(meter) === "usage" ? meter.turnoverBreaks?.find((row) => row.date === exchanges[0].date)?.usage == null || meter.entry?.usage_amount == null
+          : meter.entry?.previous_reading == null || meter.entry.exchange_removed_reading == null || meter.entry.exchange_installed_reading == null || meter.entry.current_reading == null) {
+          throw new Error(`${meter.meter_code}の交換前後の指針をすべて入力してください。`);
+        }
+      }
       for (const meter of freshMeters) {
         const period = chargePeriods[meter.subItem.asset_meter_sub_item_id] ?? { start: monthStart, end: monthEnd };
+        const meterPeriod = effectiveMeterPeriod(meter, period);
         const boundaries = turnoverDatesForMeter(meter, freshContracts, period);
         if (!boundaries.length) continue;
         const item = subItems.find((candidate) => candidate.asset_meter_sub_item_id === meter.subItem.asset_meter_sub_item_id);
@@ -1427,9 +1480,11 @@ export function KanameterWorkspacePage({
         const mode = effectiveInputMode(meter);
         const finalValue = mode === "reading" ? meter.entry?.current_reading ?? null
           : meter.entry?.usage_amount == null ? null : Number(meter.entry.usage_amount) - breaks.reduce((sum, row) => sum + Number(row.usage ?? 0), 0);
-        splitMeterReading(mode, period, meter.entry?.previous_reading ?? null, finalValue, breaks);
-        splitUnitIds.add(meter.assignments[0].unit_id);
-        splitPeriods.push(period);
+        if (mode === "reading") {
+          const exchange = (meter.exchanges ?? []).find((row) => row.date > meterPeriod.start && row.date <= meterPeriod.end);
+          validateReadingBreaksAcrossExchange(meterPeriod, meter.entry?.previous_reading ?? null, finalValue, breaks,
+            exchange ? { date: exchange.date, removed: meter.entry?.exchange_removed_reading ?? null, installed: meter.entry?.exchange_installed_reading ?? null } : null);
+        } else splitMeterReading(mode, meterPeriod, meter.entry?.previous_reading ?? null, finalValue, breaks);
       }
       for (const item of subItems.filter((candidate) => {
         const frequency = utilitySettings.find((setting) => setting.category === candidate.category)?.billing_frequency ?? "monthly";
@@ -1449,19 +1504,22 @@ export function KanameterWorkspacePage({
         const savedPrice = storedPrice ?? (evidence?.unit_price == null ? null : Number(evidence.unit_price));
         return savedPrice == null || !Number.isFinite(savedPrice) ? [] : [[surchargeId, Math.max(0, savedPrice)]];
       }));
+      const nextBillingMonth = new Date(Date.UTC(Number(billingMonth.slice(0, 4)), Number(billingMonth.slice(5, 7)), 1)).toISOString().slice(0, 7);
+      const nextSurchargeRows = await Promise.all(surcharges.map(async (surcharge) => ({
+        surchargeId: surcharge.asset_meter_surcharge_id,
+        evidence: await loadSurchargeEvidence(supabase!, assetId, nextBillingMonth, surcharge.asset_meter_surcharge_id),
+      })));
+      const nextSurchargePrices = Object.fromEntries(nextSurchargeRows.map(({ surchargeId, evidence }) => {
+        const storedPrice = loadStoredSurchargeUnitPrice(assetId, nextBillingMonth, surchargeId);
+        const savedPrice = storedPrice ?? Number(evidence?.unit_price ?? 0);
+        return [surchargeId, Number.isFinite(savedPrice) ? Math.max(0, savedPrice) : 0];
+      }));
       const freshCalculations = Object.fromEntries(
         calculationRows.map((row) => [row.asset_meter_sub_item_id, row]),
       );
-      const regularContracts = contractsForBillingPeriod(freshContracts, contractPeriodStartDate, contractReferenceDate);
-      const splitStart = splitPeriods.reduce((start, period) => period.start < start ? period.start : start, monthStart);
-      const splitEnd = splitPeriods.reduce((end, period) => period.end > end ? period.end : end, monthEnd);
-      const turnoverContracts = freshContracts.filter((contract) =>
-        contract.unit?.unit_id && splitUnitIds.has(contract.unit.unit_id)
-        && (contractOccupiesUnitAt(contract, contract.unit.unit_id, splitStart)
-          || contractOccupiesUnitAt(contract, contract.unit.unit_id, splitEnd)
-          || [contract.lease_start_date, contract.contract?.contract_start_date, contract.lease_end_date, contract.contract?.actual_end_date].some((date) => date && date >= splitStart && date <= splitEnd)),
-      );
-      const freshPeriodContracts = [...regularContracts, ...turnoverContracts.filter((contract) => !regularContracts.some((regular) => regular.lease_contract_unit_id === contract.lease_contract_unit_id))];
+      const freshPeriodContracts = contractsForBillingPeriod(freshContracts,
+        Object.values(chargePeriods).length ? Object.values(chargePeriods) : [{ start: contractPeriodStartDate, end: contractReferenceDate }],
+        tenantAdvances.filter((advance) => advance.billingMonth === billingMonth));
       const { data: savedAllocations, error: allocationLoadError } = await supabase!
         .from("meter_reading_month_allocation")
         .select("asset_meter_sub_item_id, billed_amount, source_reference, allocation_ratios")
@@ -1476,7 +1534,7 @@ export function KanameterWorkspacePage({
       ));
       const allocationDeductionRows = buildConfirmedMeterAmounts({
         contracts: freshPeriodContracts,
-        meters: freshMeters,
+        meters: freshMeters.map((meter) => splitAdvanceMeter(meter).regular),
         categorySettings,
         utilitySettings,
         subItems,
@@ -1517,7 +1575,7 @@ export function KanameterWorkspacePage({
           })), typeof savedRatios._usage_digits === "number" ? savedRatios._usage_digits : item.aggregation_decimal_digits, savedRatios._usage_rounding_mode === "floor" || savedRatios._usage_rounding_mode === "ceil" ? savedRatios._usage_rounding_mode : "round").forEach((row) => { calculatedAllocationUsageAmounts[`${row.id}|${item.asset_meter_sub_item_id}`] = row.usage; });
         }
       }
-      const amounts = buildConfirmedMeterAmounts({
+      const amountSections = buildMeterAmountSections({
         contracts: freshPeriodContracts,
         meters: freshMeters,
         categorySettings,
@@ -1540,7 +1598,8 @@ export function KanameterWorkspacePage({
         turnoverPeriod: { start: monthStart, end: monthEnd },
         chargePeriods,
         enforceSettlementAttribution: true,
-      });
+      }, tenantAdvances, nextSurchargePrices);
+      const amounts = [...amountSections.regular, ...amountSections.advance];
       await confirmMeterReadingMonth(supabase!, assetId, billingMonth, amounts);
       setSummaryMeters(freshMeters);
       setContracts(freshContracts);
@@ -1647,17 +1706,74 @@ export function KanameterWorkspacePage({
   const contractPeriodStartDate = `${contractPeriodStart.getFullYear()}-${String(contractPeriodStart.getMonth() + 1).padStart(2, "0")}-${String(contractPeriodStart.getDate()).padStart(2, "0")}`;
   const contractReferenceDate = `${contractDate.getFullYear()}-${String(contractDate.getMonth() + 1).padStart(2, "0")}-${String(contractDate.getDate()).padStart(2, "0")}`;
   const turnoverPeriod = { start: contractPeriodStartDate, end: contractReferenceDate };
-  const turnoverUnitIds = new Set(meters.flatMap((meter) => turnoverDatesForMeter(meter, turnoverDemoContracts, turnoverPeriod).length
-    ? meter.assignments.map((assignment) => assignment.unit_id) : []));
-  const regularPeriodContracts = contractsForBillingPeriod(turnoverDemoContracts, contractPeriodStartDate, contractReferenceDate);
-  const extraPeriodContracts = turnoverDemoContracts.filter((contract) =>
-    contract.unit?.unit_id && turnoverUnitIds.has(contract.unit.unit_id)
-    && !regularPeriodContracts.some((regular) => regular.lease_contract_unit_id === contract.lease_contract_unit_id)
-    && [contractPeriodStartDate, contractReferenceDate].some((date) => contractOccupiesUnitAt(contract, contract.unit!.unit_id, date)));
-  const periodContractIds = new Set([...regularPeriodContracts, ...extraPeriodContracts].map((contract) => contract.lease_contract_unit_id));
-  const periodContracts = turnoverDemoContracts.filter((contract) => periodContractIds.has(contract.lease_contract_unit_id));
-  const displayMeterRows = expandTurnoverMeterRows(meters, turnoverDemoContracts, turnoverPeriod, turnoverDrafts, turnoverDemo);
-  const displayValues = { ...values, ...Object.fromEntries(displayMeterRows.flatMap((meter) => meter.turnoverPart
+  const allChargePeriods = Object.fromEntries(subItems.flatMap((item) => {
+    const pattern = periodPatterns.find((candidate) => candidate.billing_period_pattern_id === item.billing_period_pattern_id);
+    if (!pattern) return [];
+    const previousMonth = new Date(Date.UTC(Number(billingMonth.slice(0, 4)), Number(billingMonth.slice(5, 7)) - 1 - comparisonMonthOffsetFor(item.category), 1)).toISOString().slice(0, 7);
+    const range = billingPeriodRange(billingMonth, pattern,
+      meterDateForMonth(billingMonth, item.category, item.asset_meter_date_setting_id),
+      meterDateForMonth(previousMonth, item.category, item.asset_meter_date_setting_id));
+    if (!range) return [];
+    const iso = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+    return [[item.asset_meter_sub_item_id, { start: iso(range.start), end: iso(range.end) }]];
+  })) as Record<string, { start: string; end: string }>;
+  const toggleTenantAdvance = async (contract: ContractUnit, enabled: boolean, options?: Pick<TenantAdvanceBilling, "surchargeInclusion" | "recoveryInclusion" | "surchargePriceMode">) => {
+    const tenantId = contract.contract?.tenant_id;
+    const terminationDate = contractOccupancyDates(contract).end;
+    if (!tenantId || !terminationDate) return;
+    try {
+      const readings = await Promise.all(categories.map((category) => loadMeterReadings(supabase!, assetId, billingMonth, category, comparisonMonthOffsetFor(category))));
+      const allMeters = readings.flatMap((result) => result.rows);
+      const periodFor = (meter: MeterReadingRow) => {
+        const item = subItems.find((candidate) => candidate.asset_meter_sub_item_id === meter.subItem.asset_meter_sub_item_id);
+        const pattern = periodPatterns.find((candidate) => candidate.billing_period_pattern_id === item?.billing_period_pattern_id);
+        if (!pattern) return null;
+        const offset = comparisonMonthOffsetFor(meter.subItem.category);
+        const previousMonth = new Date(Date.UTC(Number(billingMonth.slice(0, 4)), Number(billingMonth.slice(5, 7)) - 1 - offset, 1)).toISOString().slice(0, 7);
+        const range = billingPeriodRange(billingMonth, pattern,
+          meterDateForMonth(billingMonth, meter.subItem.category, item?.asset_meter_date_setting_id ?? null),
+          meterDateForMonth(previousMonth, meter.subItem.category, item?.asset_meter_date_setting_id ?? null));
+        const iso = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+        return range ? { start: iso(range.start), end: iso(range.end) } : null;
+      };
+      const meterPeriods = allMeters.flatMap((meter) => {
+        if (meter.is_rate_source || meter.is_allocation_source) return [];
+        const assignedContract = contracts.find((candidate) => candidate.contract?.tenant_id === tenantId && meter.assignments.some((assignment) =>
+          assignment.tenant_id === tenantId || assignment.unit_id === candidate.unit?.unit_id
+          || assignment.unit_id === `billing:${candidate.lease_contract_billing_unit_id}`));
+        if (!assignedContract) return [];
+        const period = periodFor(meter);
+        if (!period || period.end >= terminationDate) return [];
+        if (meter.specialCalculation) throw new Error(`${meter.meter_code}は特殊計算メーターのため前倒しを自動計算できません。`);
+        if (meter.assignments.length !== 1 || meter.parent_meter_id || meter.child_meter_ids.length) {
+          throw new Error(`${meter.meter_code}は複数区画・親子メーターのため前倒しを一括設定できません。`);
+        }
+        return [{ meter_id: meter.asset_meter_id, contract_unit_id: assignedContract.lease_contract_unit_id, regular_end: period.end }];
+      });
+      if (!enabled && !window.confirm("このテナントの前倒し請求を解除します。前倒し対象メーターの当月検針値は未入力に戻ります。続けますか？")) return;
+      await setTenantAdvanceBilling(supabase!, assetId, tenantId, billingMonth, terminationDate, meterPeriods, enabled,
+        options?.surchargeInclusion ?? "next", options?.recoveryInclusion ?? "next", options?.surchargePriceMode ?? "current");
+      setTenantAdvances(await loadTenantAdvanceBilling(supabase!, assetId, billingMonth));
+      await refreshMeterData();
+      if (enabled) setAdvanceDialog(null);
+      setNotice(enabled ? "テナントの請求を解約日まで前倒しにしました。対象メーターの通常末と解約日の値を入力してください。" : "テナントの前倒し請求を解除しました。");
+    } catch (reason) { setError((reason as Error).message); }
+  };
+  const requestTenantAdvance = (contract: ContractUnit, enabled: boolean) => {
+    if (enabled) {
+      const existing = tenantAdvances.find((row) => row.tenantId === contract.contract?.tenant_id && row.billingMonth === billingMonth);
+      setAdvanceDialog({ contract, surchargeInclusion: existing?.surchargeInclusion ?? "next", recoveryInclusion: existing?.recoveryInclusion ?? "next", surchargePriceMode: existing?.surchargePriceMode ?? "current" });
+    } else void toggleTenantAdvance(contract, false);
+  };
+  const periodContracts = contractsForBillingPeriod(turnoverDemoContracts,
+    Object.values(allChargePeriods).length ? Object.values(allChargePeriods) : [turnoverPeriod],
+    tenantAdvances.filter((advance) => advance.billingMonth === billingMonth));
+  const displayMeterRows = expandExchangeMeterRows(expandTurnoverMeterRows(withPreviousTenantAdvanceEnds(meters, turnoverDemoContracts, tenantAdvances, billingMonth), turnoverDemoContracts, turnoverPeriod, turnoverDrafts, turnoverDemo), turnoverPeriod, exchangeReadingDrafts);
+  const displayValues = { ...values, ...Object.fromEntries(displayMeterRows.flatMap((meter) => meter.exchangePart
+    ? [[meter.asset_meter_id, (meter.exchangePart.side === "new" && meter.turnoverPart?.boundary
+      ? turnoverDrafts[meter.turnoverPart.originalMeterId]?.[meter.turnoverPart.boundary]
+      : exchangeReadingDrafts[meter.exchangePart.originalMeterId]?.[meter.exchangePart.side === "old" ? "removed" : "current"])
+      ?? String((effectiveInputMode(meter) === "reading" ? meter.entry?.current_reading : meter.entry?.usage_amount) ?? "")]] : meter.turnoverPart
     ? [[meter.asset_meter_id, turnoverDrafts[meter.turnoverPart.originalMeterId]?.[meter.turnoverPart.boundary ?? "final"]
       ?? String((effectiveInputMode(meter) === "reading" ? meter.entry?.current_reading : meter.entry?.usage_amount) ?? "")]] : [])) };
   const billableCategoryContracts = activeCategory
@@ -1685,7 +1801,7 @@ export function KanameterWorkspacePage({
     : [];
   // 小分類画面では現在表示中の最新メーターデータを使う。summaryMeters は集計タブを
   // 開いた時だけ更新されるため、こちらを固定参照すると控除元金額が0円になり得る。
-  const currentCalculationMeters = activeCategory ? meters : summaryMeters;
+  const currentCalculationMeters = withPreviousTenantAdvanceEnds(activeCategory ? meters : summaryMeters, contracts, tenantAdvances, billingMonth);
   useEffect(() => {
     if (!assetId || !subItems.some((item) => item.calculation_mode === "allocated_amount")) {
       setCalculatedAllocationCharges({});
@@ -2314,11 +2430,16 @@ export function KanameterWorkspacePage({
             billingMonth={billingMonth}
             categorySettings={categorySettings}
             utilitySettings={utilitySettings}
-            meters={summaryMeters}
+            meters={withPreviousTenantAdvanceEnds(summaryMeters, contracts, tenantAdvances, billingMonth)}
             contracts={periodContracts}
+            tenantAdvances={tenantAdvances}
+            chargePeriods={allChargePeriods}
+            confirmed={status === "confirmed"}
+            onToggleTenantAdvance={requestTenantAdvance}
             subItems={subItems}
             surcharges={surcharges}
             surchargePrices={summarySurchargePrices}
+            nextSurchargePrices={nextSummarySurchargePrices}
             unitPriceCalculations={unitPriceCalculations}
             // 基本料画面と同じ按分計算済みの税抜金額を集計にも渡す。
             // 保存済みの旧按分額を直接参照すると、税込6,612円などが再表示されてしまう。
@@ -2459,7 +2580,9 @@ export function KanameterWorkspacePage({
                   // 増額分は請求フラグとは別に対象・除外を確認する画面なので、
                   // 請求対象外のテナントも検針期間内であれば一覧に残す。
                   contracts={periodContracts}
-                  meters={meters}
+                  meters={withPreviousTenantAdvanceEnds(meters, contracts, tenantAdvances, billingMonth)}
+                  tenantAdvances={tenantAdvances}
+                  chargePeriods={allChargePeriods}
                   subItems={categorySubItems}
                   categorySettings={categorySettings}
                   utilitySettings={utilitySettings}
@@ -2530,6 +2653,7 @@ export function KanameterWorkspacePage({
                     turnoverContracts={turnoverDemoContracts}
                     turnoverPeriod={{ start: contractPeriodStartDate, end: contractReferenceDate }}
                     category={mainTab as UtilityCategory}
+                    billingFrequency={selectedUtilitySetting?.billing_frequency ?? "monthly"}
                     lineItemId={selectedSubItem.asset_billing_line_item_id}
                     unitPriceOverride={calculatedUnitPrices[selectedSubItem.asset_meter_sub_item_id]}
                     defaultUnitPrice={selectedUtilitySetting?.price_scope === "category"
@@ -2541,6 +2665,8 @@ export function KanameterWorkspacePage({
                     amountCalculationScope={selectedSubItem.amount_calculation_scope}
                     taxRoundingMode={selectedSubItem.tax_rounding_mode}
                     values={displayValues}
+                    exchangeReadingDrafts={exchangeReadingDrafts}
+                    advancedTenantIds={new Set(tenantAdvances.filter((row) => row.billingMonth === billingMonth).map((row) => row.tenantId))}
                     saveStates={saveStates}
                     confirmed={status === "confirmed"}
                     turnoverDemo={turnoverDemo}
@@ -2549,11 +2675,45 @@ export function KanameterWorkspacePage({
                     columnStorageUserId={profile.user_id}
                     usageOnly={usageOnly && selectedSubItem.amount_calculation_scope === "unit"}
                     onChange={(meter, value) => {
+                      if (meter.exchangePart?.side === "new" && meter.turnoverPart?.boundary) { const { originalMeterId, boundary } = meter.turnoverPart; setTurnoverDrafts((current) => ({ ...current, [originalMeterId]: { ...current[originalMeterId], [boundary]: value } })); return; }
+                      if (meter.exchangePart) { const { originalMeterId, side } = meter.exchangePart; setExchangeReadingDrafts((current) => ({ ...current, [originalMeterId]: { ...current[originalMeterId], [side === "old" ? "removed" : "current"]: value } })); return; }
                       if (!meter.turnoverPart) { queueSave(meter, value); return; }
                       const { originalMeterId, boundary } = meter.turnoverPart;
                       setTurnoverDrafts((current) => ({ ...current, [originalMeterId]: { ...current[originalMeterId], [boundary ?? "final"]: value } }));
                     }}
                     onBlur={(meter) => {
+                      if (meter.exchangePart?.side === "new" && meter.turnoverPart?.boundary) {
+                        const { originalMeterId, boundary } = meter.turnoverPart;
+                        const value = turnoverDrafts[originalMeterId]?.[boundary];
+                        if (value != null && value.trim() !== "") void saveTurnoverMeterBreak(supabase!, assetId, billingMonth, originalMeterId, boundary, effectiveInputMode(meter), Number(value))
+                          .then(refreshMeterData).catch((reason: Error) => setError(reason.message));
+                        return;
+                      }
+                      if (meter.exchangePart) {
+                        const original = meters.find((row) => row.asset_meter_id === meter.exchangePart!.originalMeterId);
+                        if (!original) return;
+                        const draft = exchangeReadingDrafts[original.asset_meter_id] ?? {};
+                        const numberOrNull = (raw: string | undefined, fallback: number | null | undefined) => raw === undefined ? fallback ?? null : raw.trim() === "" ? null : Number(raw);
+                        if (effectiveInputMode(original) === "usage") {
+                          const oldStored = original.turnoverBreaks?.find((row) => row.date === meter.exchangePart!.date)?.usage ?? null;
+                          const newStored = original.entry?.usage_amount == null || oldStored == null ? null : Number(original.entry.usage_amount) - Number(oldStored);
+                          const oldUsage = numberOrNull(draft.removed, oldStored);
+                          const newUsage = numberOrNull(draft.current, newStored);
+                          void (async () => {
+                            if (oldUsage != null) await saveTurnoverMeterBreak(supabase!, assetId, billingMonth, original.asset_meter_id, meter.exchangePart!.date, "usage", oldUsage);
+                            if (newUsage != null) await saveMeterReading(supabase!, assetId, billingMonth, original.asset_meter_id, (oldUsage ?? 0) + newUsage);
+                            await refreshMeterData();
+                          })().catch((reason: Error) => setError(reason.message));
+                          return;
+                        }
+                        void saveExchangeReadings(supabase!, assetId, billingMonth, original.asset_meter_id,
+                          original.entry?.previous_reading ?? null,
+                          numberOrNull(draft.removed, original.entry?.exchange_removed_reading),
+                          numberOrNull(draft.installed, original.entry?.exchange_installed_reading),
+                          numberOrNull(draft.current, original.entry?.current_reading),
+                        ).then(refreshMeterData).catch((reason: Error) => setError(reason.message));
+                        return;
+                      }
                       if (!meter.turnoverPart) { validateReadingAfterInput(meter); return; }
                       if (turnoverDemo) return;
                       const { originalMeterId, boundary } = meter.turnoverPart;
@@ -2580,7 +2740,15 @@ export function KanameterWorkspacePage({
                                 throw new Error("各区間の使用量を入力してください。");
                               }
                               if (breakValues.every((row) => (mode === "reading" ? row.reading : row.usage) != null)) {
-                                splitMeterReading(mode, turnoverPeriod, original.entry?.previous_reading ?? null, Number(value), breakValues);
+                                if (mode === "reading") {
+                                  const period = effectiveMeterPeriod(original, turnoverPeriod);
+                                  const exchange = (original.exchanges ?? []).find((row) => row.date > period.start && row.date <= period.end);
+                                  const draft = exchangeReadingDrafts[originalMeterId] ?? {};
+                                  const reading = (input: string | undefined, saved: number | null | undefined) =>
+                                    input === undefined ? saved ?? null : input.trim() === "" ? null : Number(input);
+                                  validateReadingBreaksAcrossExchange(period, original.entry?.previous_reading ?? null, Number(value), breakValues,
+                                    exchange ? { date: exchange.date, removed: reading(draft.removed, original.entry?.exchange_removed_reading), installed: reading(draft.installed, original.entry?.exchange_installed_reading) } : null);
+                                } else splitMeterReading(mode, effectiveMeterPeriod(original, turnoverPeriod), original.entry?.previous_reading ?? null, Number(value), breakValues);
                               }
                               for (const row of breakValues) {
                                 const input = turnoverDrafts[originalMeterId]?.[row.date];
@@ -2589,13 +2757,37 @@ export function KanameterWorkspacePage({
                                 }
                               }
                               const total = mode === "reading" ? Number(value) : Number(value) + breakValues.reduce((sum, row) => sum + Number(row.usage ?? 0), 0);
-                              await saveMeterReading(supabase!, assetId, billingMonth, originalMeterId, total);
+                              const period = effectiveMeterPeriod(original, turnoverPeriod);
+                              const exchange = mode === "reading" ? (original.exchanges ?? []).find((row) => row.date > period.start && row.date <= period.end) : null;
+                              if (exchange) {
+                                const draft = exchangeReadingDrafts[originalMeterId] ?? {};
+                                const reading = (input: string | undefined, saved: number | null | undefined) =>
+                                  input === undefined ? saved ?? null : input.trim() === "" ? null : Number(input);
+                                await saveExchangeReadings(supabase!, assetId, billingMonth, originalMeterId,
+                                  original.entry?.previous_reading ?? null,
+                                  reading(draft.removed, original.entry?.exchange_removed_reading),
+                                  reading(draft.installed, original.entry?.exchange_installed_reading), total);
+                              } else await saveMeterReading(supabase!, assetId, billingMonth, originalMeterId, total);
                             }
                             await refreshMeterData();
                           } catch (reason) { setError((reason as Error).message); }
                         })();
                       } catch (reason) { setError((reason as Error).message); }
                     }}
+                    onExchangeInstalledChange={(meter, value) => { const id = meter.exchangePart!.originalMeterId; setExchangeReadingDrafts((current) => ({ ...current, [id]: { ...current[id], installed: value } })); }}
+                    onExchangeInstalledBlur={(meter) => {
+                      const original = meters.find((row) => row.asset_meter_id === meter.exchangePart?.originalMeterId);
+                      if (!original) return;
+                      const draft = exchangeReadingDrafts[original.asset_meter_id] ?? {};
+                      const numberOrNull = (raw: string | undefined, fallback: number | null | undefined) => raw === undefined ? fallback ?? null : raw.trim() === "" ? null : Number(raw);
+                      void saveExchangeReadings(supabase!, assetId, billingMonth, original.asset_meter_id,
+                        original.entry?.previous_reading ?? null,
+                        numberOrNull(draft.removed, original.entry?.exchange_removed_reading),
+                        numberOrNull(draft.installed, original.entry?.exchange_installed_reading),
+                        numberOrNull(draft.current, original.entry?.current_reading),
+                      ).then(refreshMeterData).catch((reason: Error) => setError(reason.message));
+                    }}
+                    onToggleTenantAdvance={requestTenantAdvance}
                   />
                   </>
                 ) : (
@@ -2607,6 +2799,18 @@ export function KanameterWorkspacePage({
           </>
         )}
       </main>
+      {advanceDialog && <div className="rollover-modal-backdrop" role="presentation" onMouseDown={() => !advanceSaving && setAdvanceDialog(null)}>
+        <section className="rollover-modal advance-settings-modal" role="dialog" aria-modal="true" aria-labelledby="advance-settings-title" onMouseDown={(event) => event.stopPropagation()}>
+          <header><div><span>前倒し請求</span><h2 id="advance-settings-title">{advanceDialog.contract.contract?.tenant?.tenant_name}の前倒し設定</h2></div><button type="button" className="rollover-modal-close" aria-label="閉じる" disabled={advanceSaving} onClick={() => setAdvanceDialog(null)}>×</button></header>
+          <p>解約日までの公共料金を当月に前倒し請求します。増額分の扱いを選択してください。</p>
+          <div className="advance-settings-form">
+            <label>回収不足額の計算に含める月<select value={advanceDialog.recoveryInclusion} onChange={(event) => setAdvanceDialog((current) => current && { ...current, recoveryInclusion: event.target.value as TenantAdvanceBilling["recoveryInclusion"] })}><option value="current">当月</option><option value="next">次月</option><option value="none">含めない</option></select></label>
+            <label>増額分単価の計算用使用量に含める月<select value={advanceDialog.surchargeInclusion} onChange={(event) => setAdvanceDialog((current) => current && { ...current, surchargeInclusion: event.target.value as TenantAdvanceBilling["surchargeInclusion"] })}><option value="current">当月</option><option value="next">次月</option><option value="none">含めない</option></select></label>
+            <label>前倒し分の増額分請求<select value={advanceDialog.surchargePriceMode} onChange={(event) => setAdvanceDialog((current) => current && { ...current, surchargePriceMode: event.target.value as TenantAdvanceBilling["surchargePriceMode"] })}><option value="current">当月の増額分単価で計算</option><option value="next">次月の単価で計算（未設定なら0円）</option><option value="none">請求しない</option></select></label>
+          </div>
+          <footer><button type="button" className="primary" disabled={advanceSaving} onClick={() => { setAdvanceSaving(true); void toggleTenantAdvance(advanceDialog.contract, true, advanceDialog).finally(() => setAdvanceSaving(false)); }}>{advanceSaving ? "保存中…" : "前倒しを設定"}</button></footer>
+        </section>
+      </div>}
       {rolloverConfirmationOpen && rolloverCandidates.length > 0 && (
         <div className="rollover-modal-backdrop" role="presentation" onMouseDown={() => setRolloverConfirmationOpen(false)}>
           <section className="rollover-modal" role="dialog" aria-modal="true" aria-labelledby="rollover-modal-title" onMouseDown={(event) => event.stopPropagation()}>
@@ -3062,10 +3266,15 @@ function SummaryView({
   categorySettings,
   utilitySettings,
   contracts,
+  tenantAdvances,
+  chargePeriods,
+  confirmed,
+  onToggleTenantAdvance,
   meters,
   subItems,
   surcharges,
   surchargePrices,
+  nextSurchargePrices,
   unitPriceCalculations,
   monthlyFixedCharges,
   allocatedUsages,
@@ -3078,9 +3287,14 @@ function SummaryView({
   utilitySettings: AssetUtilitySetting[];
   meters: MeterReadingRow[];
   contracts: ContractUnit[];
+  tenantAdvances: TenantAdvanceBilling[];
+  chargePeriods: Record<string, { start: string; end: string }>;
+  confirmed: boolean;
+  onToggleTenantAdvance: (contract: ContractUnit, enabled: boolean) => void;
   subItems: MeterSubItem[];
   surcharges: MeterSurcharge[];
   surchargePrices: Record<string, number>;
+  nextSurchargePrices: Record<string, number>;
   unitPriceCalculations: Record<string, MeterUnitPriceCalculation>;
   monthlyFixedCharges: Record<string, number>;
   allocatedUsages: Record<string, number>;
@@ -3100,10 +3314,9 @@ function SummaryView({
     ["office", "warehouse", "storage", "signage"].includes((row.unit?.unit_type ?? "").toLowerCase())
     && isContractAnyCategoryBillable(row, summaryCategories),
   );
-  const billingGroupIds = Array.from(new Set(eligibleContracts.map((row) => billingGroupKey(row))));
   // 小分類画面・集計・増額分・請求連携が参照する共通の確定明細。
   // 集計画面ではここで確定した使用量・税抜金額を再計算せず、そのまま表示・加算する。
-  const confirmedRows = buildConfirmedMeterAmounts({
+  const amountSections = buildMeterAmountSections({
     contracts: eligibleContracts,
     meters,
     categorySettings,
@@ -3117,7 +3330,10 @@ function SummaryView({
     allocatedUsages,
     allocatedUsageSettings,
     billingMonth,
-  });
+    chargePeriods,
+  }, tenantAdvances, nextSurchargePrices);
+  const confirmedRows = amountSections.regular;
+  const billingGroupIds = Array.from(new Set(confirmedRows.map(settlementConfirmedGroupKey)));
   const summaryRows = billingGroupIds.map((billingGroupId) => {
     const tenantContracts = eligibleContracts.filter((row) => billingGroupKey(row) === billingGroupId);
     const billingRows = confirmedRows.filter((row) =>
@@ -3199,7 +3415,7 @@ function SummaryView({
           <tbody>
             {summaryRows.map((row) => (
               <tr key={row.tenantId}>
-                <td><TenantNameWithRounding name={row.tenantName} contracts={row.tenantContracts} /></td>
+                <td><TenantNameWithRounding name={row.tenantName} contracts={row.tenantContracts} />{(() => { const contract = row.tenantContracts[0]; const end = contractOccupancyDates(contract).end; const checked = tenantAdvances.some((flag) => flag.tenantId === contract.contract?.tenant_id && flag.billingMonth === billingMonth); const monthEnd = new Date(Date.UTC(Number(billingMonth.slice(0, 4)), Number(billingMonth.slice(5, 7)), 0)).toISOString().slice(0, 10); const eligible = end && subItems.some((item) => advanceEligible(chargePeriods[item.asset_meter_sub_item_id]?.end ?? monthEnd, end)); return end && (checked || eligible) ? <label className="advance-billing-toggle"><input type="checkbox" checked={checked} disabled={confirmed} onChange={(event) => onToggleTenantAdvance(contract, event.target.checked)} />解約日までの請求を前倒し</label> : null; })()}</td>
                 <td className="summary-unit-cell">{row.floors}</td>
                 {row.groups.flatMap((group, groupIndex) => [
                   ...(group.basicAmount != null ? [<td className={`numeric ${group.enabled && group.basicEnabled ? "" : "summary-disabled-cell"}`} key={`${groupIndex}-basic`}>{group.enabled && group.basicEnabled ? formatYen(group.basicAmount) : null}</td>] : []),
@@ -3235,6 +3451,22 @@ function SummaryView({
           </tfoot>
         </ResizableTable>
       </div>
+      {amountSections.advance.length > 0 && <div className="advance-summary-section">
+        <h3>前倒し請求分</h3>
+        <div className="table-wrap"><table className="workspace-data-table advance-summary-table">
+          <thead><tr><th>テナント名</th><th>対象期間</th><th>分類</th><th>請求項目</th><th>使用量</th><th>金額（税抜）</th></tr></thead>
+          <tbody>{amountSections.advance.map((row, index) => {
+            const flag = tenantAdvances.find((candidate) => candidate.billingMonth === billingMonth && candidate.tenantId === row.tenant_id);
+            const item = subItems.find((candidate) => candidate.asset_meter_sub_item_id === row.source_id)
+              ?? subItems.find((candidate) => candidate.category === row.category && candidate.sub_item_kind === "custom");
+            const end = item ? chargePeriods[item.asset_meter_sub_item_id]?.end : null;
+            const start = end ? new Date(Date.parse(`${end}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10) : null;
+            const period = start && flag ? `${Number(start.slice(5, 7))}/${Number(start.slice(8, 10))}～${Number(flag.terminationDate.slice(5, 7))}/${Number(flag.terminationDate.slice(8, 10))}` : "—";
+            return <tr key={`${row.tenant_id}-${row.source_id}-${index}`}><td>{row.tenant_name}</td><td>{period}</td><td>{labels[row.category]}</td><td>{row.source_name.replace(/^【前倒し】/, "")}</td><td className="numeric">{row.usage_amount ? formatUsagePreservingFraction(row.usage_amount, row.usage_rounding_digits ?? 1) : "—"}</td><td className="numeric">{formatYen(row.amount)}</td></tr>;
+          })}</tbody>
+          <tfoot><tr><th colSpan={5}>前倒し請求分 合計</th><th className="numeric">{formatYen(amountSections.advance.reduce((sum, row) => sum + Number(row.amount), 0))}</th></tr></tfoot>
+        </table></div>
+      </div>}
     </section>
   );
 }
@@ -3282,10 +3514,13 @@ function SettingsView({
   const [usageRoundingMode, setUsageRoundingMode] = useState<"floor" | "round" | "ceil">(activeSubItem?.usage_rounding_mode ?? "round");
   const [variablePriceForUnpricedOnly, setVariablePriceForUnpricedOnly] = useState(activeSubItem?.variable_price_for_unpriced_only ?? false);
   const [orderedMeters, setOrderedMeters] = useState(meters);
+  const [showExchangedMeters, setShowExchangedMeters] = useState(false);
   const commonAllocationSourceIds = new Set(orderedMeters.flatMap((meter) => meter.allocation_common_source_meter_ids));
   const combinedPositionSourceIds = new Set(orderedMeters.filter(isCombinedPositionSource).map((meter) => meter.asset_meter_id));
   const settingsVisibleMeters = orderedMeters.filter((meter) => !commonAllocationSourceIds.has(meter.asset_meter_id) || combinedPositionSourceIds.has(meter.asset_meter_id));
   const [meterNameDrafts, setMeterNameDrafts] = useState<Record<string, string>>({});
+  const [exchangeMeterId, setExchangeMeterId] = useState<string | null>(null);
+  const [exchangeDraft, setExchangeDraft] = useState({ name: "", date: "" });
   const [tagMeterId, setTagMeterId] = useState<string | null>(null);
   const [editingTagId, setEditingTagId] = useState<string | null>(null);
   const [tagDraft, setTagDraft] = useState({ name: "", color: "#8eaadb" });
@@ -4110,14 +4345,18 @@ function SettingsView({
         <label>使用量入力桁数<input type="number" min={0} max={3} step={1} value={inputDecimalDigits} onChange={(event) => setInputDecimalDigits(Math.min(3, Math.max(0, Number(event.target.value))))} /></label>
         <label>使用量集計桁数<input type="number" min={0} max={3} step={1} value={aggregationDecimalDigits} onChange={(event) => setAggregationDecimalDigits(Math.min(3, Math.max(0, Number(event.target.value))))} /></label>
         <label>使用量の小数点処理<select value={usageRoundingMode} onChange={(event) => setUsageRoundingMode(event.target.value as "floor" | "round" | "ceil")}><option value="ceil">切り上げ</option><option value="round">四捨五入</option><option value="floor">切り捨て</option></select></label>
-        <label className="checkbox-label variable-price-checkbox"><input type="checkbox" checked={variablePriceForUnpricedOnly} onChange={(event) => setVariablePriceForUnpricedOnly(event.target.checked)} />単価未設定のテナントのみ変動単価を使用</label>
+        <div className="meter-display-options">
+          <label className="checkbox-label variable-price-checkbox"><input type="checkbox" checked={variablePriceForUnpricedOnly} onChange={(event) => setVariablePriceForUnpricedOnly(event.target.checked)} />単価未設定のテナントのみ変動単価を使用</label>
+          <label className="checkbox-label show-exchanged-checkbox"><input type="checkbox" checked={showExchangedMeters} onChange={(event) => setShowExchangedMeters(event.target.checked)} />交換済みメーターを表示</label>
+        </div>
         <button type="button" className="primary compact meter-display-save" disabled={saving} onClick={() => void saveDisplaySettings()}>{saving ? "保存中…" : "設定を保存"}</button>
       </div>
       <div className="table-wrap">
-        <ResizableTable className="workspace-data-table meter-settings-table" storageKey="meter-settings-common-v6" columnGroups={["drag", "tag", "meter", "unit", "input-method", "input-digits", "parent-meter", "adjustment", "fixed-value", "surcharge-exclusion", "action"]}>
-          <thead><tr><ColumnHeader columnGroup="drag" /><ColumnHeader columnGroup="tag">タグ</ColumnHeader><ColumnHeader columnGroup="meter">メーター名</ColumnHeader><ColumnHeader columnGroup="unit">設置区画</ColumnHeader><ColumnHeader columnGroup="input-method">読取値入力</ColumnHeader><ColumnHeader columnGroup="input-digits">個別入力設定</ColumnHeader><ColumnHeader columnGroup="parent-meter">子メーター</ColumnHeader><ColumnHeader columnGroup="adjustment">補正設定</ColumnHeader><ColumnHeader columnGroup="fixed-value">固定値登録</ColumnHeader><ColumnHeader columnGroup="surcharge-exclusion">増額分設定</ColumnHeader><ColumnHeader columnGroup="action" /></tr></thead>
+        <ResizableTable className="workspace-data-table meter-settings-table" storageKey="meter-settings-common-v7" columnGroups={["drag", "tag", "meter", "unit", "input-method", "input-digits", "parent-meter", "adjustment", "fixed-value", "surcharge-exclusion", "action", "exchange-date"]}>
+          <thead><tr><ColumnHeader columnGroup="drag" /><ColumnHeader columnGroup="tag">タグ</ColumnHeader><ColumnHeader columnGroup="meter">メーター名</ColumnHeader><ColumnHeader columnGroup="unit">設置区画</ColumnHeader><ColumnHeader columnGroup="input-method">読取値入力</ColumnHeader><ColumnHeader columnGroup="input-digits">個別入力設定</ColumnHeader><ColumnHeader columnGroup="parent-meter">子メーター</ColumnHeader><ColumnHeader columnGroup="adjustment">補正設定</ColumnHeader><ColumnHeader columnGroup="fixed-value">固定値登録</ColumnHeader><ColumnHeader columnGroup="surcharge-exclusion">増額分設定</ColumnHeader><ColumnHeader columnGroup="action" /><ColumnHeader columnGroup="exchange-date" /></tr></thead>
           <tbody>
             {settingsVisibleMeters.map((meter) => {
+              const latestExchange = meter.exchanges?.slice(-1)[0];
               const assignment = activeAssignment(meter);
               const combinedAllocation = meter.allocation_common_source_meter_ids.length > 0 && activeAssignments(meter).some((row) => row.allocation_method === "area" || row.allocation_method === "ratio");
               const allocationSourceSetting = meter.is_allocation_source || isCombinedPositionSource(meter);
@@ -4128,6 +4367,14 @@ function SettingsView({
                   )
                 : undefined;
               return (<Fragment key={meter.asset_meter_id}>
+                {showExchangedMeters && meter.exchanges?.map((exchange, exchangeIndex) => <tr className="exchanged-meter-row" key={`${meter.asset_meter_id}:old:${exchange.date}`}>
+                  <td className="drag-cell">—</td><td>—</td>
+                  <td><input aria-label={`${exchange.oldName}の旧メーター名`} value={exchange.oldName} disabled /></td>
+                  <td><select aria-label={`${exchange.oldName}の旧設置区画`} value={assignment?.unit_id ?? ""} disabled><option value={assignment?.unit_id ?? ""}>{assignment?.unit?.unit_name || assignment?.unit?.unit_code || "未割当"}</option></select></td>
+                  <td colSpan={6}>交換済み・編集不可</td>
+                  <td />
+                  <td className="exchange-date-label">{Number(exchange.date.slice(5, 7))}/{Number(exchange.date.slice(8, 10))}取外{exchangeIndex < (meter.exchanges?.length ?? 0) - 1 ? `（${exchange.newName}へ交換）` : ""}</td>
+                </tr>)}
                 <tr
                   className={draggingMeterId === meter.asset_meter_id ? "is-dragging" : ""}
                   onDragOver={(event) => event.preventDefault()}
@@ -4234,7 +4481,8 @@ function SettingsView({
                   <td><div className="meter-adjustment-control"><input type="checkbox" aria-label={`${meter.meter_code}の固定値登録`} checked={Boolean(meter.fixedValue)} disabled={saving || meter.is_allocation_source || Boolean(meter.specialCalculation)} onChange={(event) => event.target.checked ? openFixedValue(meter) : void disableFixedValue(meter)} />{meter.fixedValue && <button type="button" className="meter-adjustment-status" onClick={() => openFixedValue(meter)}>設定済み</button>}</div></td>
                   </>}
                   <td><div className="meter-adjustment-control"><input type="checkbox" aria-label={`${meter.meter_code}の増額分設定`} checked={Boolean(meter.surcharge_exclusion_mode)} disabled={saving || meter.subItem.category !== 'electric' || meter.is_rate_source || allocationSourceSetting} title={meter.subItem.category !== 'electric' ? '電気メーターで設定できます' : meter.is_rate_source || allocationSourceSetting ? '請求使用量のないメーターでは設定できません' : undefined} onChange={(event) => event.target.checked ? openSurchargeMode(meter) : void disableSurchargeMode(meter)} />{meter.surcharge_exclusion_mode && <button type="button" className="meter-adjustment-status" disabled={saving} onClick={() => openSurchargeMode(meter)}>{meter.surcharge_exclusion_mode === 'exclude_all' ? '計算・請求から除外' : '請求のみ除外'}</button>}</div></td>
-                  <td>{!allocationSourceSetting && !meter.specialCalculation && <button className="danger-text" onClick={() => void remove(meter)}>削除</button>}</td>
+                  <td><div className="meter-row-actions">{!allocationSourceSetting && !meter.specialCalculation && <><button type="button" className="meter-exchange-button" disabled={saving} onClick={() => { setExchangeMeterId(meter.asset_meter_id); setExchangeDraft({ name: meter.meter_code, date: "" }); }}>メーター交換</button><button className="danger-text" onClick={() => void remove(meter)}>削除</button></>}</div></td>
+                  <td className="exchange-date-label">{latestExchange && `${Number(latestExchange.date.slice(5, 7))}/${Number(latestExchange.date.slice(8, 10))}取付`}</td>
                 </tr>
               </Fragment>);
             })}
@@ -4275,6 +4523,16 @@ function SettingsView({
             {editingTagId && <button type="button" className="danger-text" disabled={saving} onClick={() => void removeEditingTag()}>タグを削除</button>}
             <button type="button" className="primary" disabled={saving || !tagDraft.name.trim()} onClick={() => void saveTagDraft()}>{saving ? "保存中…" : editingTagId ? "変更を保存" : "追加して選択"}</button>
           </footer>
+        </section>
+      </div>
+    )}
+    {exchangeMeterId && (
+      <div className="rollover-modal-backdrop" role="presentation" onMouseDown={() => !saving && setExchangeMeterId(null)}>
+        <section className="rollover-modal meter-adjustment-modal" role="dialog" aria-modal="true" aria-labelledby="meter-exchange-title" onMouseDown={(event) => event.stopPropagation()}>
+          <header><div><span>メーター設定</span><h2 id="meter-exchange-title">メーター交換</h2></div><button type="button" className="rollover-modal-close" aria-label="閉じる" onClick={() => setExchangeMeterId(null)}>×</button></header>
+          <p>交換日を境に旧メーターと新メーターの使用量を分けます。名称をそのまま引き継ぐこともできます。</p>
+          <div className="meter-adjustment-form"><label>交換後のメーター名<input autoFocus value={exchangeDraft.name} onChange={(event) => setExchangeDraft((current) => ({ ...current, name: event.target.value }))} /></label><label>交換日<input type="date" value={exchangeDraft.date} onChange={(event) => setExchangeDraft((current) => ({ ...current, date: event.target.value }))} /></label></div>
+          <footer><button type="button" className="primary" disabled={saving || !exchangeDraft.name.trim() || !exchangeDraft.date} onClick={() => { if (!exchangeMeterId) return; setSaving(true); onError(""); void exchangeMeter(supabase!, exchangeMeterId, exchangeDraft.date, exchangeDraft.name).then(async () => { setExchangeMeterId(null); await onChanged(); onNotice("メーター交換を登録しました。"); }).catch((reason: Error) => onError(reason.message)).finally(() => setSaving(false)); }}>{saving ? "保存中…" : "交換を登録"}</button></footer>
         </section>
       </div>
     )}
@@ -4833,15 +5091,21 @@ function nihonbashiTurnoverContracts(contracts: ContractUnit[], withVacancy = fa
 function turnoverDatesForMeter(meter: MeterReadingRow, contracts: ContractUnit[], period: { start: string; end: string }) {
   if (meter.turnoverPart) return [];
   if (meter.is_rate_source || meter.is_allocation_source || meter.specialCalculation || meter.fixedValue) return [];
+  const effectivePeriod = effectiveMeterPeriod(meter, period);
   const unitIds = new Set(meter.assignments.map((assignment) => assignment.unit_id));
   const dates = new Set<string>();
+  if (meter.advanceBilling?.regularEnd === period.end) dates.add(period.end);
   for (const contract of contracts) {
     if (!contract.unit?.unit_id || !unitIds.has(contract.unit.unit_id)) continue;
     const { start, end } = contractOccupancyDates(contract);
-    if (start && start > period.start && start <= period.end) dates.add(turnoverBoundary(start, "move_in"));
-    if (end && end >= period.start && end < period.end) dates.add(turnoverBoundary(end, "move_out"));
+    if (start && start > effectivePeriod.start && start <= effectivePeriod.end) dates.add(turnoverBoundary(start, "move_in"));
+    if (end && end >= effectivePeriod.start && end < effectivePeriod.end) dates.add(turnoverBoundary(end, "move_out"));
   }
-  return [...dates].filter((date) => date >= period.start && date < period.end).sort();
+  return [...dates].filter((date) => date >= effectivePeriod.start && date < effectivePeriod.end).sort();
+}
+
+function effectiveMeterPeriod(meter: MeterReadingRow, period: { start: string; end: string }) {
+  return resolveMeterPeriod(period, meter.advanceBilling ?? null, meter.previousAdvanceEnd ?? null);
 }
 
 function expandTurnoverMeterRows(
@@ -4850,8 +5114,15 @@ function expandTurnoverMeterRows(
 ): MeterReadingRow[] {
   const nextDay = (date: string) => new Date(Date.parse(`${date}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
   return meters.flatMap((meter) => {
+    const meterPeriod = effectiveMeterPeriod(meter, period);
     const dates = turnoverDatesForMeter(meter, contracts, period);
-    if (!dates.length || meter.assignments.length !== 1 || meter.parent_meter_id || meter.child_meter_ids.length) return [meter];
+    if (!dates.length || meter.assignments.length !== 1 || meter.parent_meter_id || meter.child_meter_ids.length) {
+      if (meter.previousAdvanceEnd && meterPeriod.start !== period.start && meter.assignments.length === 1) {
+        const owner = turnoverOwnerForDate(contracts, meter.assignments[0].unit_id, meterPeriod.start);
+        return [{ ...meter, assignments: [{ ...meter.assignments[0], tenant_id: owner?.contract?.tenant_id ?? "__vacant_after_advance__" }] }];
+      }
+      return [meter];
+    }
     const mode = effectiveInputMode(meter);
     const values = dates.map((date, index) => {
       const saved = meter.turnoverBreaks?.find((row) => row.date === date);
@@ -4864,8 +5135,8 @@ function expandTurnoverMeterRows(
         : Number(meter.entry.usage_amount) - values.reduce((sum, value) => sum + Number(value), 0)) ?? "");
     const unitId = meter.assignments[0].unit_id;
     return Array.from({ length: dates.length + 1 }, (_, index) => {
-      const start = index === 0 ? period.start : nextDay(dates[index - 1]);
-      const end = dates[index] ?? period.end;
+      const start = index === 0 ? meterPeriod.start : nextDay(dates[index - 1]);
+      const end = dates[index] ?? meterPeriod.end;
       const boundary = dates[index] ?? null;
       const owner = turnoverOwnerForDate(contracts, unitId, start);
       const value = boundary ? values[index] : finalValue;
@@ -4880,7 +5151,7 @@ function expandTurnoverMeterRows(
         meter_label: meter.meter_label,
         sort_order: meter.sort_order + index / 10,
         assignments: [{ ...meter.assignments[0], tenant_id: owner?.contract?.tenant_id ?? null }],
-        entry: { previous_reading: previous, current_reading: mode === "reading" ? current : null, usage_amount: usage },
+        entry: { ...meter.entry, previous_reading: previous, current_reading: mode === "reading" ? current : null, usage_amount: usage },
         turnoverPart: { originalMeterId: meter.asset_meter_id, index, start, end, boundary },
       };
     });
@@ -4890,8 +5161,47 @@ function expandTurnoverMeterRows(
 function turnoverTenantSuffix(part: NonNullable<MeterReadingRow["turnoverPart"]>) {
   const short = (date: string) => `${Number(date.slice(5, 7))}/${Number(date.slice(8, 10))}`;
   if (part.index === 0) return ` ※～${short(part.end)}`;
-  if (!part.boundary) return ` ※${short(part.start)}～`;
+  if (!part.boundary) return ` ※${short(part.start)}～${short(part.end)}`;
   return ` ※${short(part.start)}～${short(part.end)}`;
+}
+
+function expandExchangeMeterRows(
+  meters: MeterReadingRow[], period: { start: string; end: string }, drafts: Record<string, Record<string, string>>,
+): MeterReadingRow[] {
+  const value = (draft: string | undefined, stored: number | null | undefined) =>
+    draft === undefined ? stored ?? null : draft.trim() === "" ? null : Number(draft);
+  return meters.flatMap((meter) => {
+    if (!meter.assignments.length) return [meter];
+    const segmentStart = meter.turnoverPart?.start ?? period.start;
+    const segmentEnd = meter.turnoverPart?.end ?? period.end;
+    const exchanges = (meter.exchanges ?? []).filter((exchange) =>
+      (meter.turnoverPart ? exchange.date >= segmentStart : exchange.date > segmentStart) && exchange.date <= segmentEnd);
+    if (meter.turnoverPart && exchanges.length === 0) {
+      const lastExchange = (meter.exchanges ?? []).filter((exchange) => exchange.date <= segmentStart).slice(-1)[0];
+      const nextExchange = (meter.exchanges ?? []).find((exchange) => exchange.date > segmentEnd);
+      return [{ ...meter, meter_code: lastExchange?.newName ?? nextExchange?.oldName ?? meter.meter_code }];
+    }
+    if (exchanges.length !== 1) return [meter];
+    const exchange = exchanges[0];
+    const originalMeterId = meter.turnoverPart?.originalMeterId ?? meter.asset_meter_id;
+    const draft = drafts[originalMeterId] ?? {};
+    const readingMode = effectiveInputMode(meter) === "reading";
+    const oldStored = readingMode ? meter.entry?.exchange_removed_reading : meter.turnoverBreaks?.find((row) => row.date === exchange.date)?.usage;
+    const newStored = readingMode ? meter.entry?.current_reading : meter.entry?.usage_amount == null || oldStored == null ? null : Number(meter.entry.usage_amount) - Number(oldStored);
+    const removed = value(draft.removed, oldStored);
+    const installed = value(draft.installed, meter.entry?.exchange_installed_reading);
+    const current = value(meter.turnoverPart?.boundary ? undefined : draft.current, newStored);
+    const previous = meter.entry?.previous_reading ?? null;
+    const common = { ...meter, meter_label: null };
+    return [
+      { ...common, asset_meter_id: `${meter.asset_meter_id}:exchange:old`, meter_code: exchange.oldName,
+        entry: { previous_reading: readingMode ? previous : null, current_reading: readingMode ? removed : null, usage_amount: readingMode ? previous == null || removed == null ? null : removed - previous : removed },
+        exchangePart: { originalMeterId, side: "old" as const, date: exchange.date } },
+      { ...common, asset_meter_id: `${meter.asset_meter_id}:exchange:new`, meter_code: exchange.newName, sort_order: meter.sort_order + 0.1,
+        entry: { previous_reading: readingMode ? installed : null, current_reading: readingMode ? current : null, usage_amount: readingMode ? installed == null || current == null ? null : current - installed : current },
+        exchangePart: { originalMeterId, side: "new" as const, date: exchange.date } },
+    ];
+  });
 }
 
 function CustomItemTable({
@@ -4902,6 +5212,7 @@ function CustomItemTable({
   turnoverPeriod,
   turnoverDemo,
   category,
+  billingFrequency,
   lineItemId,
   unitPriceOverride,
   defaultUnitPrice,
@@ -4911,6 +5222,8 @@ function CustomItemTable({
   amountCalculationScope,
   taxRoundingMode,
   values,
+  exchangeReadingDrafts,
+  advancedTenantIds,
   saveStates,
   confirmed,
   usageHistory,
@@ -4919,6 +5232,9 @@ function CustomItemTable({
   usageOnly,
   onChange,
   onBlur,
+  onExchangeInstalledChange,
+  onExchangeInstalledBlur,
+  onToggleTenantAdvance,
 }: {
   billingMonth: string;
   meters: MeterReadingRow[];
@@ -4927,6 +5243,7 @@ function CustomItemTable({
   turnoverPeriod?: { start: string; end: string };
   turnoverDemo?: boolean;
   category: UtilityCategory;
+  billingFrequency?: "monthly" | "odd" | "even";
   lineItemId: string | null;
   unitPriceOverride?: number;
   defaultUnitPrice: number | null;
@@ -4936,6 +5253,8 @@ function CustomItemTable({
   amountCalculationScope: AmountCalculationScope;
   taxRoundingMode: "none" | "floor" | "round" | "ceil";
   values: Record<string, string>;
+  exchangeReadingDrafts?: Record<string, Record<string, string>>;
+  advancedTenantIds?: Set<string>;
   saveStates: Record<string, SaveState>;
   confirmed: boolean;
   usageHistory: {
@@ -4947,6 +5266,9 @@ function CustomItemTable({
   usageOnly: boolean;
   onChange: (meter: MeterReadingRow, value: string) => void;
   onBlur: (meter: MeterReadingRow) => void;
+  onExchangeInstalledChange?: (meter: MeterReadingRow, value: string) => void;
+  onExchangeInstalledBlur?: (meter: MeterReadingRow) => void;
+  onToggleTenantAdvance?: (contract: ContractUnit, enabled: boolean) => void;
 }) {
   const turnoverMeterIds = new Set(meters.filter((meter) => turnoverContracts && turnoverPeriod && turnoverDatesForMeter(meter, turnoverContracts, turnoverPeriod).length > 0).map((meter) => meter.asset_meter_id));
   const splitBillingTenantIds = new Set(
@@ -5370,6 +5692,7 @@ function CustomItemTable({
             const lastInUnit = index === orderedMeters.length - 1 || displayUnitKey(orderedMeters[index + 1]) !== currentUnitKey;
             let unitMeterCount = 1;
             while (index + unitMeterCount < orderedMeters.length && displayUnitKey(orderedMeters[index + unitMeterCount]) === currentUnitKey) unitMeterCount += 1;
+            const unitPeriodMeter = turnoverPeriod && orderedMeters.slice(index, index + unitMeterCount).find((candidate) => candidate.previousAdvanceEnd && effectiveMeterPeriod(candidate, turnoverPeriod).start !== turnoverPeriod.start);
             const currentTenantKey = displayTenantKey(meter);
             const firstInTenant = index === 0 || displayTenantKey(orderedMeters[index - 1]) !== currentTenantKey;
             const lastInTenant = index === orderedMeters.length - 1 || displayTenantKey(orderedMeters[index + 1]) !== currentTenantKey;
@@ -5517,22 +5840,23 @@ function CustomItemTable({
                       {allocationOwner ? allocationOwner.meter_label ?? allocationOwner.meter_code : <TenantNameWithRounding
                         name={contract?.contract?.tenant?.tenant_name ?? "空室"}
                         contracts={tenantMeters.map((tenantMeter) => contractFor(tenantMeter)).filter((item): item is ContractUnit => Boolean(item))}
-                      />}{!allocationOwner && meter.turnoverPart && <span className="turnover-period-note">{turnoverTenantSuffix(meter.turnoverPart)}</span>}
+                      />}
+                      {!allocationOwner && contract?.contract?.tenant_id && turnoverPeriod && !orderedMeters.slice(0, index).some((candidate) => contractFor(candidate)?.contract?.tenant_id === contract.contract?.tenant_id) && (() => { const end = contractOccupancyDates(contract).end; const checked = advancedTenantIds?.has(contract.contract!.tenant_id) ?? false; return end && (checked || advanceEligible(turnoverPeriod.end, end)) ? <label className="advance-billing-toggle"><input type="checkbox" checked={checked} disabled={confirmed || !onToggleTenantAdvance} onChange={(event) => onToggleTenantAdvance?.(contract, event.target.checked)} />解約日までの請求を前倒し</label> : null; })()}
                     </span>
                   </td>
                 )}
                 {firstInFloor && <td className={`floor-identity ${floorEndsTenant ? "tenant-boundary" : ""}`} rowSpan={floorMeterCount + (!allocationSource && !allocationParent ? allocationResultsForFloor.length : 0)}><span className="merged-value">{allocationParent ? "—" : formatFloor(allocationOwner?.assignments[0]?.unit?.floor_label ?? unit?.floor_label)}</span></td>}
                 {firstInUnit && (
                   <>
-                    <td className={`unit-identity ${unitEndsTenant ? "tenant-boundary" : ""}`} rowSpan={unitMeterCount + unitAllocationResultCount}><span className="merged-value">{allocationOwner || tenantOnlyAssignment ? "—" : meter.is_rate_source ? "大元メーター" : unit?.unit_name || unit?.unit_code || "未割当"}</span></td>
+                    <td className={`unit-identity ${unitEndsTenant ? "tenant-boundary" : ""}`} rowSpan={unitMeterCount + unitAllocationResultCount}><span className="merged-value">{allocationOwner || tenantOnlyAssignment ? "—" : meter.is_rate_source ? "大元メーター" : unit?.unit_name || unit?.unit_code || "未割当"}{!allocationOwner && meter.turnoverPart && <span className="turnover-period-note">{turnoverTenantSuffix(meter.turnoverPart)}</span>}{!meter.turnoverPart && unitPeriodMeter && turnoverPeriod && <span className="turnover-period-note"> ※{Number(effectiveMeterPeriod(unitPeriodMeter, turnoverPeriod).start.slice(5, 7))}/{Number(effectiveMeterPeriod(unitPeriodMeter, turnoverPeriod).start.slice(8, 10))}～</span>}</span></td>
                   </>
                 )}
-                <td><strong className="meter-code-with-tag">{combinedResult ? <span>└{combinedResult.parent.meter_label ?? combinedResult.parent.meter_code} 按分</span> : allocationParent ? <>{meter.tag && <span className="meter-tag-badge" style={{ backgroundColor: meter.tag.color, color: readableTextColor(meter.tag.color) }}>{meter.tag.tag_name}</span>}{isDirectMultiUnitAllocationParent(meter) ? meter.meter_code : "按分用親メーター"}</> : allocationSource ? <span className="allocation-source-meter-code">{meter.meter_label ?? meter.meter_code}</span> : <>{meter.tag && <span className="meter-tag-badge" style={{ backgroundColor: meter.tag.color, color: readableTextColor(meter.tag.color) }}>{meter.tag.tag_name}</span>}{((meter.child_meter_ids?.length ?? 0) > 0 || meter.parent_meter_id) && <span className="child-meter-mark">↳ 親</span>}{meter.meter_code}</>}</strong></td>
+                <td><strong className="meter-code-with-tag">{combinedResult ? <span>└{combinedResult.parent.meter_label ?? combinedResult.parent.meter_code} 按分</span> : allocationParent ? <>{meter.tag && <span className="meter-tag-badge" style={{ backgroundColor: meter.tag.color, color: readableTextColor(meter.tag.color) }}>{meter.tag.tag_name}</span>}{isDirectMultiUnitAllocationParent(meter) ? meter.meter_code : "按分用親メーター"}</> : allocationSource ? <span className="allocation-source-meter-code">{meter.meter_label ?? meter.meter_code}</span> : <>{meter.tag && <span className="meter-tag-badge" style={{ backgroundColor: meter.tag.color, color: readableTextColor(meter.tag.color) }}>{meter.tag.tag_name}</span>}{((meter.child_meter_ids?.length ?? 0) > 0 || meter.parent_meter_id) && <span className="child-meter-mark">↳ 親</span>}{meter.meter_code}{(() => { const exchange = meter.exchangePart?.side === "new" ? meter.exchanges?.find((row) => row.date === meter.exchangePart?.date) : meter.exchangePart ? null : meter.exchanges?.filter((row) => row.date > (turnoverPeriod?.start ?? `${billingMonth}-01`) && row.date <= (turnoverPeriod?.end ?? `${billingMonth}-31`)).slice(-1)[0]; return exchange && <span className="meter-install-note">※{Number(exchange.date.slice(5, 7))}/{Number(exchange.date.slice(8, 10))}取付</span>; })()}</>}</strong></td>
                 {showsInclusiveAndExclusiveAmounts && <td className={`numeric unit-price-cell ${calculationOnly || hideDisplayedUnitPrice ? "" : unitPriceClass(price)}`}>{calculationOnly || hideDisplayedUnitPrice || displayPrices.inclusive == null ? "—" : formatYen(displayPrices.inclusive)}</td>}
                 <td className={`numeric unit-price-cell ${calculationOnly || hideDisplayedUnitPrice ? "" : unitPriceClass(price)}`}>{calculationOnly || hideDisplayedUnitPrice || isVacant && meter.turnoverPart ? "—" : formatYen(displayPrices.exclusive)}</td>
                 {showReadings && (
                   <td className="numeric reading-value">
-                    {!meterUsesReading || meter.entry?.previous_reading == null ? "—" : formatUsage(Number(meter.entry.previous_reading), meterReadingDecimalDigits(meter))}
+                    {meter.exchangePart?.side === "new" ? <div className="input-with-state"><div className="reading-input-actions"><input className="reading-input" inputMode="decimal" aria-label={`${meter.meter_code}の設置時指針`} disabled={confirmed} value={exchangeReadingDrafts?.[meter.exchangePart.originalMeterId]?.installed ?? String(meter.entry?.previous_reading ?? "")} onChange={(event) => onExchangeInstalledChange?.(meter, event.target.value)} onBlur={() => onExchangeInstalledBlur?.(meter)} onKeyDown={(event) => { if (event.key !== "Enter") return; event.preventDefault(); const nextInput = event.currentTarget.closest("tr")?.querySelector<HTMLInputElement>(".reading-entry-cell input.reading-input:not(:disabled)"); nextInput?.focus(); nextInput?.select(); }} /></div></div> : !meterUsesReading || meter.entry?.previous_reading == null ? "—" : formatUsage(Number(meter.entry.previous_reading), meterReadingDecimalDigits(meter))}
                   </td>
                 )}
                 {showReadings && (
@@ -5673,7 +5997,9 @@ function SurchargeWorkspace({
   billingMonth,
   unit,
   contracts,
-  meters,
+  meters: allMeters,
+  tenantAdvances,
+  chargePeriods,
   subItems,
   categorySettings,
   utilitySettings,
@@ -5688,6 +6014,8 @@ function SurchargeWorkspace({
   unit: string;
   contracts: ContractUnit[];
   meters: MeterReadingRow[];
+  tenantAdvances: TenantAdvanceBilling[];
+  chargePeriods: Record<string, { start: string; end: string }>;
   subItems: MeterSubItem[];
   categorySettings: MeterCategorySetting[];
   utilitySettings: AssetUtilitySetting[];
@@ -5695,6 +6023,12 @@ function SurchargeWorkspace({
   monthlyFixedCharges: Record<string, number>;
   onSettingsSaved: (settings: Pick<MeterSurcharge, "calculation_scope" | "recovery_inclusive_mode">) => void;
 }) {
+  const meters = allMeters.map((meter) => splitAdvanceMeter(meter, chargePeriods[meter.subItem.asset_meter_sub_item_id]).regular);
+  const surchargeMeters = meters.flatMap((meter) => {
+    const period = chargePeriods[meter.subItem.asset_meter_sub_item_id]
+      ?? { start: `${billingMonth}-01`, end: new Date(Date.UTC(Number(billingMonth.slice(0, 4)), Number(billingMonth.slice(5, 7)), 0)).toISOString().slice(0, 10) };
+    return expandTurnoverMeterRows([meter], contracts, period, {}, false);
+  });
   const storageKey = `kanameter-surcharge-evidence:${assetId}:${billingMonth}:${surcharge.asset_meter_surcharge_id}`;
   const storedEvidence = (() => {
     try {
@@ -5720,6 +6054,40 @@ function SurchargeWorkspace({
   const [scopeSaving, setScopeSaving] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [evidenceLoaded, setEvidenceLoaded] = useState(false);
+  const [priorAdvanceRecovery, setPriorAdvanceRecovery] = useState<Array<{ tenantId: string; tenantName: string; amount: number }>>([]);
+  const [priorAdvanceContracts, setPriorAdvanceContracts] = useState<ContractUnit[]>([]);
+  const [nextSurchargePrice, setNextSurchargePrice] = useState(0);
+  useEffect(() => {
+    let active = true;
+    const nextMonth = new Date(Date.UTC(Number(billingMonth.slice(0, 4)), Number(billingMonth.slice(5, 7)), 1)).toISOString().slice(0, 7);
+    void loadSurchargeEvidence(supabase!, assetId, nextMonth, surcharge.asset_meter_surcharge_id)
+      .then((evidence) => {
+        if (!active) return;
+        const price = loadStoredSurchargeUnitPrice(assetId, nextMonth, surcharge.asset_meter_surcharge_id) ?? Number(evidence?.unit_price ?? 0);
+        setNextSurchargePrice(Number.isFinite(price) ? Math.max(0, price) : 0);
+      }).catch(console.error);
+    return () => { active = false; };
+  }, [assetId, billingMonth, surcharge.asset_meter_surcharge_id]);
+  useEffect(() => {
+    const priorFlags = tenantAdvances.filter((flag) => flag.billingMonth < billingMonth
+      && (flag.surchargeInclusion === "next" || flag.recoveryInclusion === "next"));
+    if (!priorFlags.length) { setPriorAdvanceRecovery([]); setPriorAdvanceContracts([]); return; }
+    let active = true;
+    void Promise.all(Array.from(new Set(priorFlags.map((flag) => flag.billingMonth))).map((month) =>
+      loadContractUnits(supabase!, assetId, month),
+    )).then((groups) => { if (active) setPriorAdvanceContracts(groups.flat().filter((contract) =>
+      priorFlags.some((flag) => flag.tenantId === contract.contract?.tenant_id))); }).catch(console.error);
+    void Promise.all(priorFlags.filter((flag) => flag.recoveryInclusion === "next").map(async (flag) => {
+      const result = await supabase!.from("meter_reading_confirmed_amount")
+        .select("tenant_name,amount,source_name")
+        .eq("asset_id", assetId).eq("billing_month", `${flag.billingMonth}-01`)
+        .eq("tenant_id", flag.tenantId).eq("category", "electric").eq("source_kind", "subItem")
+        .like("source_name", "【前倒し】%");
+      if (result.error) throw result.error;
+      return { tenantId: flag.tenantId, tenantName: result.data?.[0]?.tenant_name ?? "", amount: (result.data ?? []).reduce((sum, row) => sum + Number(row.amount ?? 0), 0) };
+    })).then((rows) => { if (active) setPriorAdvanceRecovery(rows); }).catch(console.error);
+    return () => { active = false; };
+  }, [assetId, billingMonth, tenantAdvances]);
   const [hotelSpecialResults, setHotelSpecialResults] = useState<HotelAllocationSpecialResult[]>([]);
   const [hotelSpecialLoaded, setHotelSpecialLoaded] = useState(!hotelBuilding);
   const [hotelSpecialError, setHotelSpecialError] = useState("");
@@ -5801,24 +6169,60 @@ function SurchargeWorkspace({
     const unitId = contract.unit?.unit_id;
     if (tenantId && unitId && !firstUnitByTenant.has(tenantId)) firstUnitByTenant.set(tenantId, unitId);
   });
-  const subItemIds = Array.from(new Set(meters.map((meter) => meter.subItem.asset_meter_sub_item_id)));
-  const aggregationDigits = Math.max(0, ...meters.map((meter) => meter.subItem.aggregation_decimal_digits));
-  const usageForMeters = (itemMeters: MeterReadingRow[], unitIds: Set<string>, purpose: 'all' | 'denominator' | 'billing') => {
+  const subItemIds = Array.from(new Set(surchargeMeters.map((meter) => meter.subItem.asset_meter_sub_item_id)));
+  const aggregationDigits = Math.max(0, ...surchargeMeters.map((meter) => meter.subItem.aggregation_decimal_digits));
+  const currentAdvanceRows = buildMeterAmountSections({
+    contracts: eligibleContracts, meters: allMeters, categorySettings, utilitySettings, subItems,
+    surcharges: [], surchargePrices: {}, unitPriceCalculations, billingLineItems: [], monthlyFixedCharges,
+    billingMonth, chargePeriods,
+  }, tenantAdvances).advance.filter((row) => row.category === "electric" && row.source_kind === "subItem");
+  const currentAdvanceByTenant = new Map(tenantAdvances.filter((flag) => flag.billingMonth === billingMonth).map((flag) => {
+    const tenantUnitIds = new Set(eligibleContracts.filter((contract) => contract.contract?.tenant_id === flag.tenantId)
+      .flatMap((contract) => contract.unit?.unit_id ? [contract.unit.unit_id] : []));
+    const usage = allMeters.reduce((total, meter) => {
+      if (!meter.advanceBilling || meter.is_allocation_source || isCombinedAllocationSource(meter, allMeters)) return total;
+      const part = splitAdvanceMeter(meter, chargePeriods[meter.subItem.asset_meter_sub_item_id]).advance;
+      if (!part || !includesSurchargeDenominator(meter.surcharge_exclusion_mode)) return total;
+      const tenantShare = meter.assignments.filter((assignment) => tenantUnitIds.has(assignment.unit_id))
+        .reduce((sum, assignment) => sum + meterAllocationShare(meter, assignment.unit_id, allMeters), 0);
+      return total + calculatedMeterUsage(part, allMeters, storedMeterUsage) * tenantShare;
+    }, 0);
+    const recovery = currentAdvanceRows.filter((row) => row.tenant_id === flag.tenantId)
+      .reduce((sum, row) => sum + Number(row.amount ?? 0), 0);
+    return [flag.tenantId, { flag, usage, recovery }] as const;
+  }));
+  const priorAdvanceUsageByTenant = new Map<string, number>();
+  for (const flag of tenantAdvances.filter((row) => row.billingMonth < billingMonth && row.surchargeInclusion === "next")) {
+    const unitIds = new Set([...eligibleContracts, ...priorAdvanceContracts].filter((contract) => contract.contract?.tenant_id === flag.tenantId)
+      .flatMap((contract) => contract.unit?.unit_id ? [contract.unit.unit_id] : []));
+    const usage = allMeters.reduce((total, meter) => {
+      if (!meter.previousAdvanceEnd || !includesSurchargeDenominator(meter.surcharge_exclusion_mode)
+        || !meter.assignments.some((assignment) => unitIds.has(assignment.unit_id))) return total;
+      const period = chargePeriods[meter.subItem.asset_meter_sub_item_id];
+      if (!period || meter.previousAdvanceEnd < period.start || meter.previousAdvanceEnd >= period.end) return total;
+      const tenantShare = meter.assignments.filter((assignment) => unitIds.has(assignment.unit_id))
+        .reduce((sum, assignment) => sum + meterAllocationShare(meter, assignment.unit_id, allMeters), 0);
+      return total + Number(meter.priorAdvanceUsage ?? 0) * tenantShare;
+    }, 0);
+    priorAdvanceUsageByTenant.set(flag.tenantId, (priorAdvanceUsageByTenant.get(flag.tenantId) ?? 0) + usage);
+  }
+  const usageForMeters = (itemMeters: MeterReadingRow[], unitIds: Set<string>, purpose: 'all' | 'denominator' | 'billing', tenantIds: Set<string>) => {
     const meterItem = itemMeters[0]?.subItem;
     if (!meterItem) return 0;
     const item = subItems.find((candidate) => candidate.asset_meter_sub_item_id === meterItem.asset_meter_sub_item_id);
     if (!item) return 0;
     const usageRows = itemMeters.flatMap((meter) => {
-      if (meter.is_allocation_source || isCombinedAllocationSource(meter, meters)) return [];
+      if (meter.is_allocation_source || isCombinedAllocationSource(meter, surchargeMeters)) return [];
       if (purpose === 'denominator' && !includesSurchargeDenominator(meter.surcharge_exclusion_mode)) return [];
       if (purpose === 'billing' && !includesSurchargeBilling(meter.surcharge_exclusion_mode)) return [];
-      const usage = calculatedMeterUsage(meter, meters, storedMeterUsage);
+      const currentUsage = calculatedMeterUsage(meter, surchargeMeters, storedMeterUsage);
+       const usage = currentUsage;
       return meter.assignments.flatMap((assignment) => {
-        const included = surchargeAssignmentIncluded(assignment, unitIds, firstUnitByTenant);
+        const included = surchargeAssignmentIncluded(assignment, unitIds, firstUnitByTenant, tenantIds);
         return included ? [{
         meterId: `${meter.asset_meter_id}:${assignment.unit_id}`,
         unitId: assignment.unit_id,
-        usage: usage * meterAllocationShare(meter, assignment.unit_id, meters),
+        usage: usage * meterAllocationShare(meter, assignment.unit_id, surchargeMeters),
         usageDigits: meter.fixedValue ? Math.max(item.aggregation_decimal_digits, fractionDigits(meter.fixedValue.usage)) : undefined,
         price: null,
         }] : [];
@@ -5833,24 +6237,38 @@ function SurchargeWorkspace({
       item.amount_calculation_scope,
     ).usage;
   };
-  const usageForUnitIds = (unitIds: Set<string>, purpose: 'denominator' | 'billing') => subItemIds.reduce((total, subItemId) => {
-    const itemMeters = meters.filter((meter) => meter.subItem.asset_meter_sub_item_id === subItemId);
-    return total + usageForMeters(itemMeters, unitIds, purpose);
+  const usageForUnitIds = (unitIds: Set<string>, purpose: 'denominator' | 'billing', tenantIds: Set<string>) => subItemIds.reduce((total, subItemId) => {
+    const itemMeters = surchargeMeters.filter((meter) => meter.subItem.asset_meter_sub_item_id === subItemId);
+    return total + usageForMeters(itemMeters, unitIds, purpose, tenantIds);
   }, 0);
   const calculationGroups = calculationScope === "unit"
     ? sortedEligibleContracts.map((contract) => [contract])
     : billingGroupIds.map((billingGroupId) => sortedEligibleContracts.filter((row) => billingGroupKey(row) === billingGroupId));
+  const currentTenantIds = new Set(eligibleContracts.map((contract) => contract.contract?.tenant_id));
+  for (const historical of priorAdvanceContracts) {
+    if (!historical.contract?.tenant_id || currentTenantIds.has(historical.contract.tenant_id)) continue;
+    const existing = calculationGroups.find((group) => group[0]?.contract?.tenant_id === historical.contract?.tenant_id);
+    if (existing) existing.push(historical);
+    else calculationGroups.push([historical]);
+  }
   const isSurchargeExcluded = (contract: ContractUnit) => {
     const setting = contract.meterBilling[0];
     return setting?.surcharge_excluded === true;
   };
   const tenantRows = calculationGroups.map((tenantContracts) => {
     const unitIds = new Set(tenantContracts.flatMap((row) => row.unit?.unit_id ? [row.unit.unit_id] : []));
+    const tenantId = tenantContracts[0]?.contract?.tenant_id ?? "";
+    const tenantIds = new Set(tenantContracts.flatMap((row) => row.contract?.tenant_id ? [row.contract.tenant_id] : []));
+    const currentAdvance = currentAdvanceByTenant.get(tenantId);
+    const includedCurrent = currentAdvance?.flag.surchargeInclusion === "current" ? currentAdvance.usage : 0;
+    const includedPrior = priorAdvanceUsageByTenant.get(tenantId) ?? 0;
+    const historicalOnly = !currentTenantIds.has(tenantId);
     return {
       tenantContracts,
-      usage: usageForUnitIds(unitIds, 'denominator'),
-      billableUsage: usageForUnitIds(unitIds, 'billing'),
+      usage: (historicalOnly ? 0 : usageForUnitIds(unitIds, 'denominator', tenantIds)) + includedCurrent + includedPrior,
+      billableUsage: historicalOnly ? 0 : usageForUnitIds(unitIds, 'billing', tenantIds),
       excluded: tenantContracts.some(isSurchargeExcluded),
+      alreadyBilled: includedPrior > 0 || priorAdvanceRecovery.some((entry) => entry.tenantId === tenantId && entry.amount !== 0),
     };
   });
   // 除外は増額分の配賦先と、その分母となる使用量だけに適用する。
@@ -5861,21 +6279,26 @@ function SurchargeWorkspace({
   const electricUtilitySetting = utilitySettings.find((setting) => setting.category === "electric");
   const electricBasicItem = subItems.find((item) => item.category === "electric" && item.sub_item_kind === "basic");
   const customRecoveryIds = subItems.filter((item) => item.category === "electric" && item.sub_item_kind === "custom").map((item) => item.asset_meter_sub_item_id);
-  // 集計画面と同じ請求分割・端数処理で確定した小分類明細を、回収税抜額の唯一の集計元にする。
-  // 契約や区画単位で再計算すると、丸める単位の違いで集計画面と差額が発生する。
-  const confirmedRecoveryRows = buildConfirmedMeterAmounts({
-    contracts: recoveryContracts,
-    meters,
-    categorySettings,
-    utilitySettings,
-    subItems,
-    surcharges: [],
-    surchargePrices: {},
-    unitPriceCalculations,
-    billingLineItems: [],
-    monthlyFixedCharges,
-    billingMonth,
-  }).filter((row) => row.category === "electric" && row.source_kind === "subItem");
+  // 表の金額は小分類と同じ確定明細を区画ごとに集計する。増額分単価を掛け直さない。
+  const subItemAmounts = tenantRows.map((row, index) => {
+    const sections = buildMeterAmountSections({
+      contracts: row.tenantContracts, meters: allMeters, categorySettings, utilitySettings,
+      subItems, surcharges: [], surchargePrices: {}, unitPriceCalculations,
+      billingLineItems: [], monthlyFixedCharges, billingMonth, chargePeriods,
+    }, tenantAdvances);
+    const tenantId = row.tenantContracts[0]?.contract?.tenant_id ?? "";
+    const firstTenantRow = !tenantRows.slice(0, index).some((previous) => previous.tenantContracts[0]?.contract?.tenant_id === tenantId);
+    const regularAmount = row.tenantContracts.some((contract) => eligibleContracts.includes(contract))
+      ? sections.regular.filter((amount) => amount.category === "electric" && amount.source_kind === "subItem")
+        .reduce((sum, amount) => sum + Number(amount.amount ?? 0), 0)
+      : 0;
+    const advanceAmount = sections.advance.filter((amount) => amount.category === "electric" && amount.source_kind === "subItem")
+      .reduce((sum, amount) => sum + Number(amount.amount ?? 0), 0);
+    const currentFlag = currentAdvanceByTenant.get(tenantId)?.flag;
+    const priorAmount = firstTenantRow ? priorAdvanceRecovery.filter((entry) => entry.tenantId === tenantId)
+      .reduce((sum, entry) => sum + entry.amount, 0) : 0;
+    return { regularAmount, advanceAmount, priorAmount, currentFlag };
+  });
   const recoveryAmounts = recoveryContracts.reduce((totals, contract) => {
     const basic = contract.basics.find((row) => row.category === "electric");
     const basicAmount = Number(basic?.amount ?? 0);
@@ -5899,10 +6322,10 @@ function SurchargeWorkspace({
           inclusive: itemTotals.inclusive + Math.round(amount * (1 + DEFAULT_CONSUMPTION_TAX_RATE)),
         };
       }
-      const itemMeters = meters.filter((meter) =>
+      const itemMeters = surchargeMeters.filter((meter) =>
         meter.subItem.asset_meter_sub_item_id === subItemId
       );
-      const usage = usageForMeters(itemMeters, new Set([unitId]), 'all');
+      const usage = usageForMeters(itemMeters, new Set([unitId]), 'all', new Set(contract.contract?.tenant_id ? [contract.contract.tenant_id] : []));
       const contractItemPrice = contract.prices.find((row) => row.asset_billing_line_item_id === item.asset_billing_line_item_id);
       const contractCategoryPrice = contract.categoryPrices.find((row) => row.category === "electric");
       const contractPrice = contractUnitPriceForBillingMonth(contractItemPrice, billingMonth)
@@ -5944,12 +6367,13 @@ function SurchargeWorkspace({
       inclusive: totals.inclusive + basicInclusive + customAmounts.inclusive,
     };
   }, { exclusive: 0, inclusive: 0 });
-  const recoveryAmountExcludingTax = confirmedRecoveryRows.reduce(
-    (sum, row) => sum + (Number.isFinite(Number(row.amount)) ? Number(row.amount) : 0),
-    0,
-  );
+  const recoveryAmountExcludingTax = subItemAmounts.reduce((sum, row) => sum + row.regularAmount
+    + (row.currentFlag?.recoveryInclusion === "current" ? row.advanceAmount : 0) + row.priorAmount, 0);
+  const includedAdvanceRecovery = Array.from(currentAdvanceByTenant.values()).filter((entry) => entry.flag.recoveryInclusion === "current")
+    .reduce((sum, entry) => sum + entry.recovery, 0)
+    + priorAdvanceRecovery.reduce((sum, entry) => sum + entry.amount, 0);
   const recoveryAmountIncludingTax = recoveryInclusiveMode === "use_calculated_inclusive"
-    ? recoveryAmounts.inclusive
+    ? recoveryAmounts.inclusive + Math.round(includedAdvanceRecovery * (1 + DEFAULT_CONSUMPTION_TAX_RATE))
     : Math.round(recoveryAmountExcludingTax * (1 + DEFAULT_CONSUMPTION_TAX_RATE));
   const hotelAllocation = (() => {
     if (!hotelBuilding || !hotelDbLoaded) return null;
@@ -5991,8 +6415,14 @@ function SurchargeWorkspace({
   const effectiveTenantUnitPriceExcludingTax = adjustedUnitPriceValue != null && Number.isFinite(adjustedUnitPriceValue) && adjustedUnitPriceValue >= 0
     ? adjustedUnitPriceValue
     : tenantUnitPriceExcludingTax;
+  const currentAdvanceChargeFor = (tenantContracts: ContractUnit[], currentPrice: number | null) => {
+    const entry = currentAdvanceByTenant.get(tenantContracts[0]?.contract?.tenant_id ?? "");
+    if (!entry || entry.flag.surchargeInclusion !== "current" || entry.flag.surchargePriceMode === "none") return 0;
+    const price = entry.flag.surchargePriceMode === "next" ? nextSurchargePrice : currentPrice;
+    return price == null ? 0 : calculateSurchargeCharge(entry.usage, price, false);
+  };
   const surchargeTotalAt = (price: number | null) => price == null ? 0 : tenantRows.reduce((total, row) =>
-    total + (row.excluded ? 0 : calculateSurchargeCharge(row.billableUsage, price, false)), 0);
+    total + (row.excluded ? 0 : calculateSurchargeCharge(row.billableUsage, price, false) + currentAdvanceChargeFor(row.tenantContracts, price)), 0);
   const adjustmentShortfallExclusive = adjustedUnitPriceValue == null || tenantUnitPriceExcludingTax == null
     ? 0
     : surchargeAdjustmentShortfallExclusive(surchargeTotalAt(tenantUnitPriceExcludingTax), surchargeTotalAt(effectiveTenantUnitPriceExcludingTax));
@@ -6025,11 +6455,9 @@ function SurchargeWorkspace({
     }, 500);
     return () => window.clearTimeout(timer);
   }, [assetId, billingMonth, evidenceLoaded, periodFrom, periodTo, purchaseInvoice, purchaseUsage, surcharge.asset_meter_surcharge_id, effectiveTenantUnitPriceExcludingTax, adjustedUnitPriceValue, carryShortfallForward, adjustmentShortfallExclusive, carriedShortfallExclusive, hotelBuilding, hotelAllocation?.hotelAmount, hotelAllocation?.hotelUsage]);
-  const surchargeAmountFor = (_tenantContracts: ContractUnit[], usage: number, excluded = false) => excluded || effectiveTenantUnitPriceExcludingTax == null
-    ? null
-    : calculateSurchargeCharge(usage, effectiveTenantUnitPriceExcludingTax, false);
-  const rows = tenantRows.map(({ tenantContracts, usage, billableUsage, excluded }, index) => {
-    const amount = surchargeAmountFor(tenantContracts, billableUsage, excluded);
+  const rows = tenantRows.map(({ tenantContracts, usage, excluded }, index) => {
+    const detail = subItemAmounts[index];
+    const amount = detail.regularAmount + (detail.currentFlag?.surchargeInclusion === "current" ? detail.advanceAmount : 0);
     const tenantId = surchargeTenantKey(tenantContracts[0]);
     const floor = Array.from(new Set(tenantContracts.map((row) => formatFloor(row.unit?.floor_label)))).join("・");
     const firstInTenant = index === 0 || surchargeTenantKey(tenantRows[index - 1].tenantContracts[0]) !== tenantId;
@@ -6038,35 +6466,44 @@ function SurchargeWorkspace({
     const firstOnFloor = firstInTenant || Array.from(new Set(tenantRows[index - 1].tenantContracts.map((row) => formatFloor(row.unit?.floor_label)))).join("・") !== floor;
     let floorRowSpan = 1;
     while (index + floorRowSpan < tenantRows.length && surchargeTenantKey(tenantRows[index + floorRowSpan].tenantContracts[0]) === tenantId && Array.from(new Set(tenantRows[index + floorRowSpan].tenantContracts.map((row) => formatFloor(row.unit?.floor_label)))).join("・") === floor) floorRowSpan += 1;
-    const tenantCell = <TenantNameWithRounding name={billingGroupTenantName(tenantContracts[0])} contracts={tenantRows.slice(index, index + tenantRowSpan).flatMap((row) => row.tenantContracts)} />;
+    const tenantCell = <><TenantNameWithRounding name={billingGroupTenantName(tenantContracts[0])} contracts={tenantRows.slice(index, index + tenantRowSpan).flatMap((row) => row.tenantContracts)} />{tenantRows.slice(index, index + tenantRowSpan).some((row) => row.alreadyBilled) && <span className="meter-install-note">※請求済み</span>}</>;
     const leadingCells = [
       firstInTenant ? mergedTableCell(tenantCell, tenantRowSpan) : skippedTableCell(),
       firstOnFloor ? mergedTableCell(floor, floorRowSpan) : skippedTableCell(),
       tenantContracts.map((row) => row.unit?.unit_name || row.unit?.unit_code).filter(Boolean).join("・") || "—",
     ];
     if (calculationScope !== "unit") {
-      return [...leadingCells, excluded ? "—" : formatUsagePreservingFraction(usage, aggregationDigits), amount == null ? "—" : formatYen(amount)];
+      return [...leadingCells, excluded ? "—" : formatUsagePreservingFraction(usage, aggregationDigits), formatYen(amount)];
     }
     const tenantUsage = tenantRows
       .slice(index, index + tenantRowSpan)
       .reduce((sum, row) => sum + (row.excluded ? 0 : row.usage), 0);
-    const tenantAmount = tenantRows
-      .slice(index, index + tenantRowSpan)
-      .reduce((sum, row) => sum + (surchargeAmountFor(row.tenantContracts, row.billableUsage, row.excluded) ?? 0), 0);
+    const tenantAmount = subItemAmounts.slice(index, index + tenantRowSpan).reduce((sum, value) => sum
+      + value.regularAmount + (value.currentFlag?.surchargeInclusion === "current" ? value.advanceAmount : 0), 0);
     return [
       ...leadingCells,
       excluded ? "—" : formatUsagePreservingFraction(usage, aggregationDigits),
-      amount == null ? "—" : formatYen(amount),
+      formatYen(amount),
       firstInTenant ? mergedTableCell(formatUsagePreservingFraction(tenantUsage, aggregationDigits), tenantRowSpan) : skippedTableCell(),
-      firstInTenant ? mergedTableCell(effectiveTenantUnitPriceExcludingTax == null ? "—" : formatYen(tenantAmount), tenantRowSpan) : skippedTableCell(),
+      firstInTenant ? mergedTableCell(formatYen(tenantAmount), tenantRowSpan) : skippedTableCell(),
     ];
   });
-  const totalSurchargeAmount = tenantRows.reduce((total, row) => {
-    return total + (surchargeAmountFor(row.tenantContracts, row.billableUsage, row.excluded) ?? 0);
-  }, 0);
+  const totalDisplayedAmount = subItemAmounts.reduce((total, row) => total + row.regularAmount
+    + (row.currentFlag?.surchargeInclusion === "current" ? row.advanceAmount : 0), 0);
+  const separatedAdvances = tenantRows.flatMap((row, index) => {
+    const entry = currentAdvanceByTenant.get(row.tenantContracts[0]?.contract?.tenant_id ?? "");
+    return entry && entry.flag.surchargeInclusion !== "current" ? [{ ...row, entry, index }] : [];
+  });
+  const separatedRows = separatedAdvances.map(({ tenantContracts, entry, index }) => {
+    const amount = subItemAmounts[index].advanceAmount;
+    return [billingGroupTenantName(tenantContracts[0]), Array.from(new Set(tenantContracts.map((row) => formatFloor(row.unit?.floor_label)))).join("・"),
+      tenantContracts.map((row) => row.unit?.unit_name || row.unit?.unit_code).filter(Boolean).join("・") || "—",
+      formatUsagePreservingFraction(entry.usage, aggregationDigits), formatYen(amount)];
+  });
 
   return (
     <>
+      <div className="surcharge-tables">
       <div className="workspace-table-card">
         <div className="surcharge-workspace-toolbar"><button type="button" onClick={() => setSettingsOpen(true)}>設定</button></div>
         <DataTable
@@ -6086,12 +6523,18 @@ function SurchargeWorkspace({
                 "",
                 "",
                 formatUsagePreservingFraction(recoveryUsage, aggregationDigits),
-                effectiveTenantUnitPriceExcludingTax == null ? "—" : formatYen(totalSurchargeAmount),
+                formatYen(totalDisplayedAmount),
                 formatUsagePreservingFraction(recoveryUsage, aggregationDigits),
-                effectiveTenantUnitPriceExcludingTax == null ? "—" : formatYen(totalSurchargeAmount),
+                formatYen(totalDisplayedAmount),
               ]
-            : ["合計", "", "", formatUsagePreservingFraction(recoveryUsage, aggregationDigits), effectiveTenantUnitPriceExcludingTax == null ? "—" : formatYen(totalSurchargeAmount)]}
+            : ["合計", "", "", formatUsagePreservingFraction(recoveryUsage, aggregationDigits), formatYen(totalDisplayedAmount)]}
         />
+      </div>
+      {separatedRows.length > 0 && <div className="workspace-table-card">
+        <h3>前倒し分</h3>
+        <DataTable headers={["テナント名", "階数", "区画", "使用量", "金額"]} rows={separatedRows}
+          totalRow={["合計", "", "", formatUsagePreservingFraction(separatedAdvances.reduce((sum, row) => sum + row.entry.usage, 0), aggregationDigits), formatYen(separatedAdvances.reduce((sum, row) => sum + subItemAmounts[row.index].advanceAmount, 0))]} />
+      </div>}
       </div>
       <aside className="evidence-panel">
         <p className="eyebrow">SURCHARGE</p>

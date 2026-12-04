@@ -15,11 +15,13 @@ import type {
   MeterTag,
   MeterUnitPriceCalculation,
   MeterUnitOption,
+  TenantAdvanceBilling,
   UtilityCategory,
   UtilityTariffTier,
   UtilityTariffVersion,
 } from "../types";
 import { latestUnitPriceAdjustments, type UnitPriceAdjustment } from "./unitPriceAdjustment";
+import { exchangeUsage } from "./meterLifecycle";
 
 export async function loadUtilityTariff(
   client: SupabaseClient,
@@ -559,7 +561,7 @@ export async function loadMeterReadings(
   _comparisonMonthOffset = 1,
 ): Promise<{ rows: MeterReadingRow[]; status: "draft" | "confirmed" | null }> {
   const month = `${billingMonth}-01`;
-  const [metersResult, entriesResult, periodEntriesResult, previousEntriesResult, monthResult, allocationSourcesResult, commonSourcesResult, specialCalculationsResult, fixedValuesResult, breaksResult] = await Promise.all([
+  const [metersResult, entriesResult, periodEntriesResult, previousEntriesResult, monthResult, allocationSourcesResult, commonSourcesResult, specialCalculationsResult, fixedValuesResult, breaksResult, exchangesResult, advancesResult, priorBreaksResult, priorAdvanceEntriesResult] = await Promise.all([
     client
       .from("asset_meter")
       .select(
@@ -571,7 +573,7 @@ export async function loadMeterReadings(
       .order("sort_order"),
     client
       .from("meter_reading_entry")
-      .select("asset_meter_id, usage_amount, previous_reading, current_reading")
+      .select("asset_meter_id, usage_amount, previous_reading, current_reading, exchange_removed_reading, exchange_installed_reading")
       .eq("asset_id", assetId)
       .eq("billing_month", month),
     client
@@ -582,7 +584,7 @@ export async function loadMeterReadings(
       .order("service_month"),
     client
       .from("meter_reading_entry")
-      .select("asset_meter_id, billing_month, current_reading")
+      .select("asset_meter_id, billing_month, usage_amount, previous_reading, current_reading")
       .eq("asset_id", assetId)
       .lt("billing_month", month)
       .not("current_reading", "is", null)
@@ -601,6 +603,10 @@ export async function loadMeterReadings(
     client.from("asset_meter_special_calculation").select("id,name,amount_mode,output_asset_meter_id,result:meter_reading_month_special_calculation(billed_amount)").eq("asset_id", assetId).eq("result.billing_month", month),
     client.from("asset_meter").select("asset_meter_id,fixed_value_mode,fixed_usage_amount,fixed_billed_amount").eq("asset_id", assetId).not("fixed_value_mode", "is", null),
     client.from("meter_reading_break").select("asset_meter_id, break_date, reading, usage_amount").eq("asset_id", assetId).eq("billing_month", month).order("break_date"),
+    client.from("asset_meter_exchange").select("asset_meter_id, exchange_date, old_meter_name, new_meter_name").eq("asset_id", assetId).order("exchange_date"),
+    client.from("meter_advance_billing").select("asset_meter_id, lease_contract_unit_id, billing_month, regular_period_end, advance_period_end").eq("asset_id", assetId).lte("billing_month", month).order("billing_month", { ascending: false }),
+    client.from("meter_reading_break").select("asset_meter_id, billing_month, break_date, reading, usage_amount").eq("asset_id", assetId).lt("billing_month", month),
+    client.from("meter_reading_entry").select("asset_meter_id,billing_month,usage_amount,current_reading").eq("asset_id", assetId).lt("billing_month", month).order("billing_month", { ascending: false }),
   ]);
   fail("メーターを読み込めませんでした", metersResult.error);
   fail("保存済みの検針値を読み込めませんでした", entriesResult.error);
@@ -612,6 +618,10 @@ export async function loadMeterReadings(
   fail("特殊計算を読み込めませんでした", specialCalculationsResult.error);
   fail("固定値設定を読み込めませんでした", fixedValuesResult.error);
   fail("中間検針を読み込めませんでした", breaksResult.error);
+  if (exchangesResult.error && !["42P01", "PGRST205"].includes(exchangesResult.error.code ?? "")) fail("メーター交換を読み込めませんでした", exchangesResult.error);
+  if (advancesResult.error && !["42P01", "PGRST205"].includes(advancesResult.error.code ?? "")) fail("前倒し請求を読み込めませんでした", advancesResult.error);
+  fail("前倒し済みの検針を読み込めませんでした", priorBreaksResult.error);
+  fail("前倒し済みの使用量を読み込めませんでした", priorAdvanceEntriesResult.error);
   const breaksByMeter = new Map<string, Array<{ date: string; reading: number | null; usage: number | null }>>();
   for (const row of breaksResult.data ?? []) breaksByMeter.set(row.asset_meter_id, [
     ...(breaksByMeter.get(row.asset_meter_id) ?? []),
@@ -652,8 +662,26 @@ export async function loadMeterReadings(
       ).sort(
         (left: { effective_from: string }, right: { effective_from: string }) => right.effective_from.localeCompare(left.effective_from),
       );
+      const meterExchanges = (exchangesResult.data ?? []).filter((row) => row.asset_meter_id === meter.asset_meter_id);
+      const meterAdvances = (advancesResult.data ?? []).filter((row) => row.asset_meter_id === meter.asset_meter_id);
+      const currentAdvance = meterAdvances.find((row) => row.billing_month === month);
+      const previousAdvance = meterAdvances.find((row) => row.billing_month < month);
+      const priorEntry = previousAdvance && (priorAdvanceEntriesResult.data ?? []).find((row) => row.asset_meter_id === meter.asset_meter_id && row.billing_month === previousAdvance.billing_month);
+      const priorBreak = previousAdvance && (priorBreaksResult.data ?? []).find((row) => row.asset_meter_id === meter.asset_meter_id
+        && row.billing_month === previousAdvance.billing_month && row.break_date === previousAdvance.regular_period_end);
+      const priorAdvanceUsage = priorEntry && priorBreak
+        ? priorBreak.reading != null && priorEntry.current_reading != null
+          ? Number(priorEntry.current_reading) - Number(priorBreak.reading)
+          : priorBreak.usage_amount != null ? Number(priorEntry.usage_amount) - Number(priorBreak.usage_amount) : null
+        : null;
+      const nextExchange = meterExchanges.find((row) => row.exchange_date > month);
       return withDatabaseMeterParent({
         ...meter,
+        meter_code: nextExchange?.old_meter_name ?? meter.meter_code,
+        exchanges: meterExchanges.map((row) => ({ date: row.exchange_date, oldName: row.old_meter_name, newName: row.new_meter_name })),
+        advanceBilling: currentAdvance ? { billingMonth, contractUnitId: currentAdvance.lease_contract_unit_id, regularEnd: currentAdvance.regular_period_end, advanceEnd: currentAdvance.advance_period_end } : null,
+        previousAdvanceEnd: previousAdvance?.advance_period_end ?? null,
+        priorAdvanceUsage,
         turnoverBreaks: breaksByMeter.get(meter.asset_meter_id) ?? [],
         specialCalculation: specialCalculations.get(meter.asset_meter_id) ?? null,
         fixedValue: fixedValues.get(meter.asset_meter_id) ?? null,
@@ -718,7 +746,7 @@ export async function loadMeterManagement(
   client: SupabaseClient,
   assetId: string,
 ): Promise<{ meters: MeterReadingRow[]; units: MeterUnitOption[]; tags: MeterTag[] }> {
-  const [meters, units, billingUnits, tags, allocationSources, commonSources, specialCalculationsResult, fixedValuesResult] = await Promise.all([
+  const [meters, units, billingUnits, tags, allocationSources, commonSources, specialCalculationsResult, fixedValuesResult, exchangesResult] = await Promise.all([
     client
       .from("asset_meter")
       .select(
@@ -741,6 +769,7 @@ export async function loadMeterManagement(
     client.from("asset_meter_allocation_common_source").select("asset_meter_id, source_asset_meter_id"),
     client.from("asset_meter_special_calculation").select("id,name,amount_mode,output_asset_meter_id").eq("asset_id", assetId),
     client.from("asset_meter").select("asset_meter_id,fixed_value_mode,fixed_usage_amount,fixed_billed_amount").eq("asset_id", assetId).not("fixed_value_mode", "is", null),
+    client.from("asset_meter_exchange").select("asset_meter_id, exchange_date, old_meter_name, new_meter_name").eq("asset_id", assetId).order("exchange_date"),
   ]);
   fail("メーター設定を読み込めませんでした", meters.error);
   fail("区画を読み込めませんでした", units.error);
@@ -750,6 +779,7 @@ export async function loadMeterManagement(
   fail("共用部の按分用メーターを読み込めませんでした", commonSources.error);
   fail("特殊計算を読み込めませんでした", specialCalculationsResult.error);
   fail("固定値設定を読み込めませんでした", fixedValuesResult.error);
+  fail("メーター交換履歴を読み込めませんでした", exchangesResult.error);
   const specialCalculations = new Map((specialCalculationsResult.data ?? []).filter((row) => row.output_asset_meter_id).map((row) => [row.output_asset_meter_id, { id: row.id, name: row.name, amountMode: row.amount_mode as "fixed_unit_price" | "special", billedAmount: null }]));
   const fixedValues = new Map((fixedValuesResult.data ?? []).map((row) => [row.asset_meter_id, { mode: row.fixed_value_mode as "usage" | "usage_amount", usage: Number(row.fixed_usage_amount), amount: row.fixed_billed_amount == null ? null : Number(row.fixed_billed_amount) }]));
   const allocationSourceIds = new Set([
@@ -771,7 +801,7 @@ export async function loadMeterManagement(
     return { unit_id: billingUnitValue(row.lease_contract_billing_unit_id), billing_unit_id: row.lease_contract_billing_unit_id, unit_code: firstUnit?.unit_code ?? row.billing_unit_name, unit_name: row.billing_unit_name, floor_label: firstUnit?.floor_label ?? null, rentable_area_sqm: area, unit_type: "office" as const, tenant_name: tenant?.tenant_name ?? null, source_sort_order: baseOrder * 1000 + row.sort_order };
   });
   return {
-    meters: (meters.data ?? []).map((meter) => withDatabaseMeterParent({ ...meter, specialCalculation: specialCalculations.get(meter.asset_meter_id) ?? null, fixedValue: fixedValues.get(meter.asset_meter_id) ?? null, is_allocation_source: allocationSourceIds.has(meter.asset_meter_id), allocation_common_source_meter_ids: (commonSources.data ?? []).filter((row) => row.asset_meter_id === meter.asset_meter_id).map((row) => row.source_asset_meter_id), assignments: (meter.assignments ?? []).map(normalizeAssignment).sort((left, right) => right.effective_from.localeCompare(left.effective_from)) })) as unknown as MeterReadingRow[],
+    meters: (meters.data ?? []).map((meter) => withDatabaseMeterParent({ ...meter, exchanges: (exchangesResult.data ?? []).filter((row) => row.asset_meter_id === meter.asset_meter_id).map((row) => ({ date: row.exchange_date, oldName: row.old_meter_name, newName: row.new_meter_name })), specialCalculation: specialCalculations.get(meter.asset_meter_id) ?? null, fixedValue: fixedValues.get(meter.asset_meter_id) ?? null, is_allocation_source: allocationSourceIds.has(meter.asset_meter_id), allocation_common_source_meter_ids: (commonSources.data ?? []).filter((row) => row.asset_meter_id === meter.asset_meter_id).map((row) => row.source_asset_meter_id), assignments: (meter.assignments ?? []).map(normalizeAssignment).sort((left, right) => right.effective_from.localeCompare(left.effective_from)) })) as unknown as MeterReadingRow[],
     units: [
       ...physicalUnits.map((row, index) => ({ ...row, source_sort_order: index * 1000 })).filter((row) => !groupedPhysicalUnitIds.has(row.unit_id)),
       ...billingOptions,
@@ -796,6 +826,106 @@ export async function createMeter(
     : await client.rpc("create_kanameter_meter", { p_asset_id: assetId, p_asset_meter_sub_item_id: subItemId, p_meter_code: meterCode, p_unit_id: unitId });
   fail("メーターを追加できませんでした", error);
   return data as string;
+}
+
+export async function exchangeMeter(
+  client: SupabaseClient,
+  meterId: string,
+  exchangeDate: string,
+  newName: string,
+) {
+  const { error } = await client.rpc("exchange_kanameter_meter", {
+    p_asset_meter_id: meterId,
+    p_exchange_date: exchangeDate,
+    p_new_meter_name: newName.trim(),
+  });
+  fail("メーター交換を登録できませんでした", error);
+}
+
+export async function setMeterAdvanceBilling(
+  client: SupabaseClient, assetId: string, meterId: string, contractUnitId: string,
+  billingMonth: string, regularEnd: string, advanceEnd: string, enabled: boolean,
+) {
+  const month = `${billingMonth}-01`;
+  const state = await client.from("meter_reading_month").select("status").eq("asset_id", assetId).eq("billing_month", month).maybeSingle();
+  fail("検針月を確認できませんでした", state.error);
+  if (state.data?.status === "confirmed") throw new Error("確定済みの月は前倒し設定を変更できません。");
+  if (enabled) {
+    const { error } = await client.from("meter_advance_billing").upsert({ asset_id: assetId, asset_meter_id: meterId,
+      lease_contract_unit_id: contractUnitId, billing_month: month, regular_period_end: regularEnd, advance_period_end: advanceEnd },
+    { onConflict: "asset_meter_id,billing_month" });
+    fail("前倒し請求を設定できませんでした", error);
+  } else {
+    const breakRow = await client.from("meter_reading_break").select("break_date").eq("asset_id", assetId)
+      .eq("billing_month", month).eq("asset_meter_id", meterId).eq("break_date", regularEnd).maybeSingle();
+    fail("前倒し分の検針を確認できませんでした", breakRow.error);
+    const cleared = await client.from("meter_reading_entry").delete().eq("asset_id", assetId).eq("billing_month", month).eq("asset_meter_id", meterId);
+    fail("前倒し分の検針値を解除できませんでした", cleared.error);
+    if (breakRow.data) {
+      const removed = await client.from("meter_reading_break").delete().eq("asset_id", assetId).eq("billing_month", month)
+        .eq("asset_meter_id", meterId).eq("break_date", regularEnd);
+      fail("前倒し分の中間検針を解除できませんでした", removed.error);
+    }
+    const { error } = await client.from("meter_advance_billing").delete().eq("asset_meter_id", meterId).eq("billing_month", month);
+    fail("前倒し請求を解除できませんでした", error);
+  }
+}
+
+export async function loadTenantAdvanceBilling(client: SupabaseClient, assetId: string, billingMonth: string): Promise<TenantAdvanceBilling[]> {
+  const { data, error } = await client.from("tenant_advance_billing").select("tenant_id,billing_month,termination_date,surcharge_inclusion,recovery_inclusion,surcharge_price_mode")
+    .eq("asset_id", assetId).lte("billing_month", `${billingMonth}-01`).order("billing_month", { ascending: false });
+  if (error && ["42P01", "PGRST205"].includes(error.code ?? "")) return [];
+  fail("テナントの前倒し設定を読み込めませんでした", error);
+  return (data ?? []).map((row) => ({ tenantId: row.tenant_id, billingMonth: row.billing_month.slice(0, 7), terminationDate: row.termination_date,
+    surchargeInclusion: row.surcharge_inclusion ?? "next", recoveryInclusion: row.recovery_inclusion ?? row.surcharge_inclusion ?? "next", surchargePriceMode: row.surcharge_price_mode ?? "current" }));
+}
+
+export async function setTenantAdvanceBilling(
+  client: SupabaseClient, assetId: string, tenantId: string, billingMonth: string, terminationDate: string,
+  meters: Array<{ meter_id: string; contract_unit_id: string; regular_end: string }>, enabled: boolean,
+  surchargeInclusion: TenantAdvanceBilling["surchargeInclusion"] = "next",
+  recoveryInclusion: TenantAdvanceBilling["recoveryInclusion"] = "next",
+  surchargePriceMode: TenantAdvanceBilling["surchargePriceMode"] = "current",
+) {
+  const { error } = await client.rpc("set_kanameter_tenant_advance_options_v2", {
+    p_asset_id: assetId, p_tenant_id: tenantId, p_billing_month: `${billingMonth}-01`,
+    p_termination_date: terminationDate, p_meters: meters, p_enabled: enabled,
+    p_surcharge_inclusion: surchargeInclusion, p_recovery_inclusion: recoveryInclusion, p_surcharge_price_mode: surchargePriceMode,
+  });
+  fail("テナントの前倒し請求を設定できませんでした", error);
+}
+
+export async function saveExchangeReadings(
+  client: SupabaseClient,
+  assetId: string,
+  billingMonth: string,
+  meterId: string,
+  previous: number | null,
+  removed: number | null,
+  installed: number | null,
+  current: number | null,
+) {
+  const values = [previous, removed, installed, current].filter((value): value is number => value != null);
+  if (values.some((value) => !Number.isFinite(value) || value < 0)) throw new Error("検針値は0以上で入力してください。");
+  if (removed != null && previous != null && removed < previous) throw new Error("撤去時指針は前月指針以上で入力してください。");
+  if (current != null && installed != null && current < installed) throw new Error("当月指針は設置時指針以上で入力してください。");
+  const month = `${billingMonth}-01`;
+  const state = await client.from("meter_reading_month").select("status").eq("asset_id", assetId).eq("billing_month", month).maybeSingle();
+  fail("検針月を確認できませんでした", state.error);
+  if (state.data?.status === "confirmed") throw new Error("確定済みの検針値は変更できません。");
+  if (!state.data) {
+    const created = await client.from("meter_reading_month").insert({ asset_id: assetId, billing_month: month, status: "draft" });
+    if (created.error && created.error.code !== "23505") fail("検針月を作成できませんでした", created.error);
+  }
+  const usage = previous != null && removed != null && installed != null && current != null
+    ? exchangeUsage(previous, removed, installed, current).totalUsage : 0;
+  const { error } = await client.from("meter_reading_entry").upsert({
+    asset_id: assetId, billing_month: month, asset_meter_id: meterId,
+    previous_reading: previous, current_reading: current, usage_amount: usage,
+    exchange_removed_reading: removed, exchange_installed_reading: installed,
+    previous_reading_manual: previous != null, updated_at: new Date().toISOString(),
+  }, { onConflict: "asset_id,billing_month,asset_meter_id" });
+  fail("交換前後の検針値を保存できませんでした", error);
 }
 
 export async function createOrReuseMeter(
@@ -1618,6 +1748,21 @@ export async function saveTurnoverMeterBreak(
     .eq("asset_id", assetId).eq("billing_month", `${billingMonth}-01`).maybeSingle();
   fail("検針月の状態を確認できませんでした", monthState.error);
   if (monthState.data?.status === "confirmed") throw new Error("確定済みの検針データは変更できません。");
+  if (!monthState.data) {
+    const { error: createError } = await client.from("meter_reading_month").insert({
+      asset_id: assetId,
+      billing_month: `${billingMonth}-01`,
+      status: "draft",
+    });
+    // 同時入力で別の処理が先に親レコードを作った場合は、状態を読み直す。
+    if (createError && createError.code !== "23505") fail("検針月を作成できませんでした", createError);
+    if (createError?.code === "23505") {
+      const latest = await client.from("meter_reading_month").select("status")
+        .eq("asset_id", assetId).eq("billing_month", `${billingMonth}-01`).maybeSingle();
+      fail("検針月の状態を確認できませんでした", latest.error);
+      if (latest.data?.status === "confirmed") throw new Error("確定済みの検針データは変更できません。");
+    }
+  }
   const { error } = await client.from("meter_reading_break").upsert({
     asset_id: assetId,
     billing_month: `${billingMonth}-01`,
