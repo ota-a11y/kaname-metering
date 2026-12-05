@@ -961,20 +961,26 @@ td ul {
 .resizable-configuration-table th { position: relative; }
 .configuration-header-stack { display: inline-flex; flex-direction: column; gap: 2px; line-height: 1.25; }
 .configuration-header-stack > span:first-child { font-size: 10px; font-weight: 500; }
-.fixed-charge-modal { width: min(760px, calc(100vw - 32px)); }
-.fixed-charge-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 16px; border-radius: 10px; background: #f7faf8; }
+.fixed-charge-modal { width: min(980px, calc(100vw - 32px)); }
+.fixed-charge-form { display: grid; grid-template-columns: minmax(155px, 1fr) minmax(260px, 1.7fr) minmax(140px, .85fr) max-content; gap: 12px; padding: 16px; border-radius: 10px; background: #f7faf8; }
 .fixed-charge-form h3, .fixed-charge-list h3 { grid-column: 1 / -1; margin: 0; }
 .fixed-charge-form label { display: grid; gap: 6px; color: #42554e; font-size: 12px; font-weight: 600; }
-.fixed-charge-form label select, .fixed-charge-form label input { width: 100%; }
-.fixed-charge-form .primary { align-self: end; }
+.fixed-charge-form label select, .fixed-charge-form label input { width: 100%; min-width: 0; }
+.fixed-charge-form .primary { grid-column: 4; grid-row: 2; align-self: end; white-space: nowrap; }
+.fixed-charge-form .fixed-charge-annual-month { grid-column: 1 / 2; }
 .fixed-charge-list { display: grid; gap: 8px; margin-top: 18px; }
-.fixed-charge-list-row { display: flex; align-items: center; justify-content: space-between; gap: 20px; width: 100%; padding: 11px 13px; border: 1px solid #d7e4df; border-radius: 8px; color: #163d33; background: #fff; text-align: left; }
+.fixed-charge-list-entry { display: flex; align-items: stretch; gap: 8px; }
+.fixed-charge-list-row { display: flex; flex: 1; align-items: center; justify-content: space-between; gap: 20px; min-width: 0; padding: 11px 13px; border: 1px solid #d7e4df; border-radius: 8px; color: #163d33; background: #fff; text-align: left; }
 .fixed-charge-list-row:hover { border-color: #87ad9f; background: #f5faf7; }
 .fixed-charge-list-row > span:first-child { display: grid; gap: 2px; }
 .fixed-charge-list-row small { color: #6d7f78; }
+.fixed-charge-list-delete { padding: 0 13px; border: 1px solid #e5c8c3; border-radius: 8px; background: #fff; color: #a33a30; cursor: pointer; }
+.fixed-charge-list-delete:disabled { opacity: .5; cursor: not-allowed; }
+.fixed-charge-locked-note { padding: 10px 12px; border: 1px solid #e6d5a3; border-radius: 7px; background: #fff9e8; color: #674f19; }
 .evidence-panel .surcharge-carry-checkbox { display: flex; flex-direction: row; align-items: center; gap: 8px; margin: 4px 0 10px; }
 .evidence-panel .surcharge-carry-checkbox input { width: auto; margin: 0; flex: 0 0 auto; }
-@media (max-width: 680px) { .fixed-charge-form { grid-template-columns: 1fr; } }
+@media (max-width: 800px) { .fixed-charge-form { grid-template-columns: repeat(2, minmax(0, 1fr)); } .fixed-charge-form .primary { grid-column: auto; grid-row: auto; } }
+@media (max-width: 580px) { .fixed-charge-form { grid-template-columns: 1fr; } }
 .resizable-configuration-table td select,
 .resizable-configuration-table td input:not([type="checkbox"]) { width: 100%; min-width: 0; }
 .resizable-configuration-table td:not(.align-left) select,

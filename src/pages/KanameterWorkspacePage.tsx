@@ -71,6 +71,7 @@ import { calculateHotelAllocation, calculateOsakaElectricPercentageAllocation, o
 import { includesSurchargeBilling, includesSurchargeDenominator, type SurchargeExclusionMode } from '../lib/surchargeExclusion';
 import { allocationRatioValue, calculateMonthAllocation, calculateMonthAllocationUsage, evaluateAllocationAmountExpression, formatAllocationAmountInput, ratioForAllocationMode, type MonthAllocationMode, type MonthAllocationRatio } from "../lib/monthAllocation";
 import { contractBasicChargeAmount, isBasicChargeBillable, prorateUtilityFixedAmount } from "../lib/basicCharge";
+import { isUtilityChargeContract, showsConfiguredFixedCharge, type FixedChargeFocus } from "../lib/fixedChargeContracts";
 import { annualFixedChargeActive } from "../lib/annualFixedCharge";
 import { surchargeAdjustmentShortfallExclusive } from "../lib/surchargeAdjustment";
 import { splitMeterReading, turnoverBoundary, validateReadingBreaksAcrossExchange } from "../lib/turnoverMeterSplit";
@@ -281,9 +282,7 @@ function buildConfirmedMeterAmounts({
     start: `${billingMonth}-01`,
     end: new Date(Date.UTC(Number(billingMonth.slice(0, 4)), Number(billingMonth.slice(5, 7)), 0)).toISOString().slice(0, 10),
   };
-  const eligibleContracts = contracts.filter((row) =>
-    ["office", "warehouse", "storage", "signage"].includes((row.unit?.unit_type ?? "").toLowerCase()),
-  );
+  const eligibleContracts = contracts.filter((row) => isUtilityChargeContract(row, monthlyFixedCharges));
   const settlementTenants = new Set(eligibleContracts.filter((contract) => contract.settlement_lease_contract_unit_id)
     .map((contract) => contract.contract?.tenant_id).filter((id): id is string => Boolean(id))
     .filter((id) => new Set(eligibleContracts.filter((contract) => contract.contract?.tenant_id === id).map(billingGroupKey)).size > 1));
@@ -2544,7 +2543,7 @@ export function KanameterWorkspacePage({
                     </button>
                   )}
                   {!meterSettingsItemId && <SpecialCalculations key={`${assetId}-${selectedSubItem.asset_meter_sub_item_id}-${billingMonth}`} assetId={assetId} subItemId={selectedSubItem.asset_meter_sub_item_id} month={billingMonth} settings={false} confirmed={status === 'confirmed'} onNotice={setNotice} onSaved={refreshMeterData} />}
-                  {selectedSubItem.is_monthly_fixed && selectedSubItem.calculation_mode !== "allocated_amount" && <button type="button" className="meter-settings-link" disabled={status === "confirmed"} onClick={() => window.dispatchEvent(new Event("kanameter:open-fixed-charge-settings"))}>定額設定</button>}
+                  {selectedSubItem.is_monthly_fixed && selectedSubItem.calculation_mode !== "allocated_amount" && <button type="button" className="meter-settings-link" onClick={() => window.dispatchEvent(new Event("kanameter:open-fixed-charge-settings"))}>定額設定</button>}
                   {!selectedSubItem.is_monthly_fixed && <button
                     type="button"
                     className="meter-settings-link"
@@ -2554,7 +2553,7 @@ export function KanameterWorkspacePage({
                   </button>}
                 </div>
               )}
-              {selectedSubItem?.sub_item_kind === "basic" && groupedFixedItems.some((item) => item.calculation_mode === "fixed" || item.calculation_mode === "annual_fixed") && <div className="sub-navigation-actions"><button type="button" className="meter-settings-link" disabled={status === "confirmed"} onClick={() => window.dispatchEvent(new Event("kanameter:open-fixed-charge-settings"))}>定額設定</button></div>}
+              {selectedSubItem?.sub_item_kind === "basic" && groupedFixedItems.some((item) => item.calculation_mode === "fixed" || item.calculation_mode === "annual_fixed") && <div className="sub-navigation-actions"><button type="button" className="meter-settings-link" onClick={() => window.dispatchEvent(new Event("kanameter:open-fixed-charge-settings"))}>定額設定</button></div>}
             </div>
             {meterSettingsItemId && selectedSubItem ? (
               <SettingsView
@@ -2614,6 +2613,8 @@ export function KanameterWorkspacePage({
                     showBasicCharge={categoryBasicEnabled}
                     basicSubItemId={categorySubItems.find((item) => item.sub_item_kind === "basic")?.asset_meter_sub_item_id ?? null}
                     monthlyFixedItems={selectedSubItem.calculation_mode === "allocated_amount" ? [selectedSubItem] : groupedFixedItems}
+                    focusSubItemId={selectedSubItem.sub_item_kind === "basic" || selectedSubItem.calculation_mode === "allocated_amount" ? null : selectedSubItem.asset_meter_sub_item_id}
+                    focusMode={selectedSubItem.sub_item_kind === "basic" ? "basic" : selectedSubItem.calculation_mode === "allocated_amount" ? "all" : "fixed"}
                     monthlyFixedCharges={displayedMonthlyFixedCharges}
                     displayedFixedCharges={billableMonthlyFixedCharges}
                     allocatedUsages={displayedAllocationUsages}
@@ -2623,6 +2624,8 @@ export function KanameterWorkspacePage({
                     confirmed={status === "confirmed"}
                     onMonthlyFixedChange={(contractId, tenantId, leaseContractUnitId, subItemId, amount, annualBillingMonth) => {
                       const key = `${leaseContractUnitId}|${subItemId}`;
+                      const previousAmount = monthlyFixedCharges[key];
+                      const previousAnnualMonth = annualFixedMonths[key];
                       setMonthlyFixedCharges((current) => ({ ...current, [key]: amount }));
                       setAnnualFixedMonths((current) => annualBillingMonth == null ? Object.fromEntries(Object.entries(current).filter(([monthKey]) => monthKey !== key)) : { ...current, [key]: annualBillingMonth });
                       void saveMonthlyFixedCharge(supabase!, assetId, billingMonth, contractId, tenantId, leaseContractUnitId, subItemId, amount, annualBillingMonth)
@@ -2631,9 +2634,13 @@ export function KanameterWorkspacePage({
                             ? { ...row, meterBilling: [{ meter_reading_contract_id: savedContractId, row_no: 1, invoice_number: 1, electric_billable: true, water_billable: true, gas_billable: true, electric_sum_mode: "aggregate", water_sum_mode: "aggregate", gas_sum_mode: "aggregate", amount_rounding_mode: "floor", split_label: null, split_items: ["rent", "common", "storage", "variable"], surcharge_excluded: false, units: [], billingUnits: [], items: [] }] }
                             : row));
                           setStatus((current) => current ?? "draft");
-                          setNotice(annualBillingMonth == null ? "月額定額を保存しました。" : "毎年定額と請求月を保存しました。");
+                          setNotice(amount === 0 ? "定額設定を削除しました。" : annualBillingMonth == null ? "月額定額を保存しました。" : "毎年定額と請求月を保存しました。");
                         })
-                        .catch((reason: Error) => setError(reason.message));
+                        .catch((reason: Error) => {
+                          setMonthlyFixedCharges((current) => previousAmount == null ? Object.fromEntries(Object.entries(current).filter(([currentKey]) => currentKey !== key)) : { ...current, [key]: previousAmount });
+                          setAnnualFixedMonths((current) => previousAnnualMonth == null ? Object.fromEntries(Object.entries(current).filter(([currentKey]) => currentKey !== key)) : { ...current, [key]: previousAnnualMonth });
+                          setError(reason.message);
+                        });
                     }}
                   />
                 ) : selectedSubItem && selectedUtilitySetting?.billing_frequency !== "monthly" && selectedSubItem.invoice_display_unit === "monthly_lines" ? (
@@ -3341,7 +3348,7 @@ function SummaryView({
   }).filter((group) => group.enabled);
   const summaryCategories = categoryColumns.map((group) => group.category);
   const eligibleContracts = contracts.filter((row) =>
-    ["office", "warehouse", "storage", "signage"].includes((row.unit?.unit_type ?? "").toLowerCase())
+    isUtilityChargeContract(row, monthlyFixedCharges)
     && isContractAnyCategoryBillable(row, summaryCategories),
   );
   // 小分類画面・集計・増額分・請求連携が参照する共通の確定明細。
@@ -4792,6 +4799,8 @@ function BasicChargeTable({
   showBasicCharge,
   basicSubItemId,
   monthlyFixedItems,
+  focusSubItemId,
+  focusMode,
   monthlyFixedCharges,
   allocatedUsages,
   showAllocatedUsage,
@@ -4809,6 +4818,8 @@ function BasicChargeTable({
   showBasicCharge: boolean;
   basicSubItemId: string | null;
   monthlyFixedItems: MeterSubItem[];
+  focusSubItemId: string | null;
+  focusMode: FixedChargeFocus;
   monthlyFixedCharges: Record<string, number>;
   allocatedUsages: Record<string, number>;
   showAllocatedUsage: boolean;
@@ -4824,7 +4835,7 @@ function BasicChargeTable({
   const [draftAmount, setDraftAmount] = useState("");
   const [draftAnnualMonth, setDraftAnnualMonth] = useState(1);
   const eligibleContractsInBillingOrder = contracts.filter((row) =>
-    ["office", "warehouse", "storage", "signage"].includes(row.unit?.unit_type ?? ""),
+    ["office", "warehouse", "storage", "signage", "antenna"].includes(row.unit?.unit_type ?? ""),
   );
   const tenantKey = (contract: ContractUnit) => contract.contract?.tenant_id ?? billingGroupKey(contract);
   const tenantOrder = new Map<string, number>();
@@ -4844,7 +4855,7 @@ function BasicChargeTable({
     ),
   );
   const tenantContractsFor = (contract: ContractUnit) =>
-    eligibleContracts.filter((row) => tenantKey(row) === tenantKey(contract));
+    visibleContracts.filter((row) => tenantKey(row) === tenantKey(contract));
   const basicAmountFor = (contract: ContractUnit) =>
     Number(contract.basics.find((item) => item.category === category)?.amount ?? 0);
   const tenantBasicAmountFor = (contract: ContractUnit) =>
@@ -4858,11 +4869,14 @@ function BasicChargeTable({
   const tenantDisplayedFixedAmountFor = (contract: ContractUnit, item: MeterSubItem) =>
     tenantContractsFor(contract).reduce((sum, row) => sum + displayedFixedAmountFor(row, item), 0);
   const configurableFixedItems = monthlyFixedItems.filter((item) => item.calculation_mode === "fixed" || item.calculation_mode === "annual_fixed");
-  const tenantOptions = eligibleContracts.filter((contract, index, rows) =>
-    Boolean(contract.contract?.tenant_id) && rows.findIndex((row) => tenantKey(row) === tenantKey(contract)) === index,
+  const contractOptions = eligibleContracts.filter((contract, index, rows) =>
+    Boolean(contract.contract?.tenant_id) && rows.findIndex((row) => row.lease_contract_unit_id === contract.lease_contract_unit_id) === index,
   );
+  const contractLabel = (contract: ContractUnit) => `${billingGroupTenantName(contract)} ／ ${formatFloor(contract.unit?.floor_label)} ${contract.unit?.unit_name || contract.unit?.unit_code || "区画未設定"}`;
   const selectedFixedItem = configurableFixedItems.find((item) => item.asset_meter_sub_item_id === draftItemId);
-  const selectedTenantContract = tenantOptions.find((contract) => tenantKey(contract) === draftTenantKey);
+  const selectedTenantContract = contractOptions.find((contract) => contract.lease_contract_unit_id === draftTenantKey);
+  const visibleContracts = eligibleContracts.filter((contract) =>
+    showsConfiguredFixedCharge(contract, category, focusMode, focusSubItemId, monthlyFixedCharges));
   const configuredCharges = configurableFixedItems.flatMap((item) => eligibleContracts.flatMap((contract) => {
     const amount = fixedAmountFor(contract, item);
     if (amount == null || amount === 0) return [];
@@ -4870,8 +4884,8 @@ function BasicChargeTable({
     return [{ item, contract, amount, annualMonth: annualFixedMonths[key] }];
   }));
   const startAddingCharge = () => {
-    setDraftItemId(configurableFixedItems[0]?.asset_meter_sub_item_id ?? "");
-    setDraftTenantKey(tenantOptions[0] ? tenantKey(tenantOptions[0]) : "");
+    setDraftItemId(configurableFixedItems.find((item) => item.asset_meter_sub_item_id === focusSubItemId)?.asset_meter_sub_item_id ?? configurableFixedItems[0]?.asset_meter_sub_item_id ?? "");
+    setDraftTenantKey(contractOptions[0]?.lease_contract_unit_id ?? "");
     setDraftAmount("");
     setDraftAnnualMonth(1);
   };
@@ -4886,7 +4900,7 @@ function BasicChargeTable({
   const addFixedCharge = () => {
     const amount = Number(draftAmount.replace(/,/g, ""));
     const tenantId = selectedTenantContract?.contract?.tenant_id;
-    if (!selectedFixedItem || !selectedTenantContract || !tenantId || !Number.isFinite(amount) || amount <= 0) return;
+    if (confirmed || !selectedFixedItem || !selectedTenantContract || !tenantId || !Number.isFinite(amount) || amount <= 0) return;
     onMonthlyFixedChange(
       selectedTenantContract.meterBilling[0]?.meter_reading_contract_id ?? null,
       tenantId,
@@ -4896,6 +4910,18 @@ function BasicChargeTable({
       selectedFixedItem.calculation_mode === "annual_fixed" ? draftAnnualMonth : null,
     );
     setDraftAmount("");
+  };
+  const removeFixedCharge = (contract: ContractUnit, item: MeterSubItem) => {
+    const tenantId = contract.contract?.tenant_id;
+    if (confirmed || !tenantId) return;
+    onMonthlyFixedChange(
+      contract.meterBilling[0]?.meter_reading_contract_id ?? null,
+      tenantId,
+      contract.lease_contract_unit_id,
+      item.asset_meter_sub_item_id,
+      0,
+      null,
+    );
   };
   const headers = [
     "テナント",
@@ -4961,16 +4987,16 @@ function BasicChargeTable({
       storageKey="basic-charge"
       columnGroups={columnGroups}
       groupedHeaders={groupedHeaders}
-      rows={eligibleContracts.map((contract, index) => {
-        const firstInTenant = index === 0 || tenantKey(eligibleContracts[index - 1]) !== tenantKey(contract);
+      rows={visibleContracts.map((contract, index) => {
+        const firstInTenant = index === 0 || tenantKey(visibleContracts[index - 1]) !== tenantKey(contract);
         const tenantRowSpan = tenantContractsFor(contract).length;
         const floor = contract.unit?.floor_label ?? "";
-        const firstOnFloor = firstInTenant || (eligibleContracts[index - 1]?.unit?.floor_label ?? "") !== floor;
+        const firstOnFloor = firstInTenant || (visibleContracts[index - 1]?.unit?.floor_label ?? "") !== floor;
         let floorRowSpan = 1;
         while (
-          index + floorRowSpan < eligibleContracts.length &&
-          tenantKey(eligibleContracts[index + floorRowSpan]) === tenantKey(contract) &&
-          (eligibleContracts[index + floorRowSpan].unit?.floor_label ?? "") === floor
+          index + floorRowSpan < visibleContracts.length &&
+          tenantKey(visibleContracts[index + floorRowSpan]) === tenantKey(contract) &&
+          (visibleContracts[index + floorRowSpan].unit?.floor_label ?? "") === floor
         ) {
           floorRowSpan += 1;
         }
@@ -5006,12 +5032,12 @@ function BasicChargeTable({
       totalRow={[
         "合計", "", "",
         ...(showBasicCharge ? [
-          formatYen(eligibleContracts.reduce((sum, row) => sum + basicAmountFor(row), 0)),
-          formatYen(eligibleContracts.reduce((sum, row) => sum + basicAmountFor(row), 0)),
+          formatYen(visibleContracts.reduce((sum, row) => sum + basicAmountFor(row), 0)),
+          formatYen(visibleContracts.reduce((sum, row) => sum + basicAmountFor(row), 0)),
         ] : []),
         ...monthlyFixedItems.flatMap((item) => {
-          const total = formatYen(eligibleContracts.reduce((sum, contract) => sum + displayedFixedAmountFor(contract, item), 0));
-          return item.calculation_mode === "allocated_amount" && showAllocatedUsage ? [formatUsage(eligibleContracts.reduce((sum, contract) => sum + allocatedUsageFor(contract, item), 0), allocatedUsageDigits), total, total] : [total, total];
+          const total = formatYen(visibleContracts.reduce((sum, contract) => sum + displayedFixedAmountFor(contract, item), 0));
+          return item.calculation_mode === "allocated_amount" && showAllocatedUsage ? [formatUsage(visibleContracts.reduce((sum, contract) => sum + allocatedUsageFor(contract, item), 0), allocatedUsageDigits), total, total] : [total, total];
         }),
       ]}
     />
@@ -5024,7 +5050,7 @@ function BasicChargeTable({
       totalRow={["合計", "", "", ...(showBasicCharge ? [formatYen(advanceContracts.reduce((sum, row) => sum + advanceBasicAmountFor(row), 0)), formatYen(advanceContracts.reduce((sum, row) => sum + advanceBasicAmountFor(row), 0))] : []),
         ...monthlyFixedItems.flatMap((item) => { const total = formatYen(advanceContracts.reduce((sum, row) => sum + advanceFixedAmountFor(row, item), 0)); return item.calculation_mode === "allocated_amount" && showAllocatedUsage ? ["—", total, total] : [total, total]; })]}
     /></div>}
-    {fixedModalOpen && <div className="calculator-modal-backdrop" role="presentation" onMouseDown={() => setFixedModalOpen(false)}><section className="calculator-modal fixed-charge-modal" role="dialog" aria-modal="true" aria-label="定額設定" onMouseDown={(event) => event.stopPropagation()}><header><div><span className="eyebrow">FIXED CHARGES</span><h2>定額設定</h2></div><button type="button" className="calculator-modal-close" aria-label="閉じる" onClick={() => setFixedModalOpen(false)}>×</button></header><p>毎月定額・毎年定額の請求をテナントごとに設定します。</p><div className="fixed-charge-form"><h3>請求を追加</h3><label>請求項目<select value={draftItemId} onChange={(event) => setDraftItemId(event.target.value)}>{configurableFixedItems.map((item) => <option key={item.asset_meter_sub_item_id} value={item.asset_meter_sub_item_id}>{item.sub_item_name}（{item.calculation_mode === "annual_fixed" ? "毎年定額" : "毎月定額"}）</option>)}</select></label><label>テナント<select value={draftTenantKey} onChange={(event) => setDraftTenantKey(event.target.value)}>{tenantOptions.map((contract) => <option key={tenantKey(contract)} value={tenantKey(contract)}>{billingGroupTenantName(contract)}</option>)}</select></label><label>請求額（税抜）<input type="text" inputMode="numeric" value={draftAmount} placeholder="例：120,000" onChange={(event) => setDraftAmount(event.target.value)} /></label>{selectedFixedItem?.calculation_mode === "annual_fixed" && <label>請求月<select value={draftAnnualMonth} onChange={(event) => setDraftAnnualMonth(Number(event.target.value))}>{Array.from({ length: 12 }, (_, index) => index + 1).map((month) => <option key={month} value={month}>{month}月</option>)}</select></label>}<button type="button" className="primary" disabled={!selectedFixedItem || !selectedTenantContract || !(Number(draftAmount.replace(/,/g, "")) > 0)} onClick={addFixedCharge}>請求を追加</button></div><div className="fixed-charge-list"><h3>設定済みの請求</h3>{configuredCharges.length ? configuredCharges.map(({ item, contract, amount, annualMonth }) => <button type="button" className="fixed-charge-list-row" key={`${contract.lease_contract_unit_id}|${item.asset_meter_sub_item_id}`} onClick={() => { setDraftItemId(item.asset_meter_sub_item_id); setDraftTenantKey(tenantKey(contract)); setDraftAmount(String(amount)); setDraftAnnualMonth(annualMonth ?? 1); }}><span><strong>{billingGroupTenantName(contract)}</strong><small>{item.sub_item_name}</small></span><span>{formatYen(amount)}{item.calculation_mode === "annual_fixed" ? `／${annualMonth ?? 1}月請求` : "／毎月"}</span></button>) : <p className="empty-state">設定済みの定額請求はありません。</p>}</div><footer><button type="button" className="secondary" onClick={() => setFixedModalOpen(false)}>閉じる</button></footer></section></div>}
+    {fixedModalOpen && <div className="calculator-modal-backdrop" role="presentation" onMouseDown={() => setFixedModalOpen(false)}><section className="calculator-modal fixed-charge-modal" role="dialog" aria-modal="true" aria-label="定額設定" onMouseDown={(event) => event.stopPropagation()}><header><div><span className="eyebrow">FIXED CHARGES</span><h2>定額設定</h2></div><button type="button" className="calculator-modal-close" aria-label="閉じる" onClick={() => setFixedModalOpen(false)}>×</button></header><p>毎月定額・毎年定額の請求を区画の契約ごとに設定します。テナントが入れ替わった場合は、新しい契約へ設定してください。</p>{confirmed && <p className="fixed-charge-locked-note">この月は確定済みです。設定を変更するには先に確定を解除してください。</p>}<div className="fixed-charge-form"><h3>区画（契約）を追加</h3><label>請求項目<select value={draftItemId} onChange={(event) => setDraftItemId(event.target.value)}>{configurableFixedItems.map((item) => <option key={item.asset_meter_sub_item_id} value={item.asset_meter_sub_item_id}>{item.sub_item_name}（{item.calculation_mode === "annual_fixed" ? "毎年定額" : "毎月定額"}）</option>)}</select></label><label>区画（契約）<select value={draftTenantKey} onChange={(event) => setDraftTenantKey(event.target.value)}>{contractOptions.map((contract) => <option key={contract.lease_contract_unit_id} value={contract.lease_contract_unit_id}>{contractLabel(contract)}</option>)}</select></label><label>請求額（税抜）<input type="text" inputMode="numeric" value={draftAmount} placeholder="例：120,000" onChange={(event) => setDraftAmount(event.target.value)} /></label>{selectedFixedItem?.calculation_mode === "annual_fixed" && <label className="fixed-charge-annual-month">請求月<select value={draftAnnualMonth} onChange={(event) => setDraftAnnualMonth(Number(event.target.value))}>{Array.from({ length: 12 }, (_, index) => index + 1).map((month) => <option key={month} value={month}>{month}月</option>)}</select></label>}<button type="button" className="primary" disabled={confirmed || !selectedFixedItem || !selectedTenantContract || !(Number(draftAmount.replace(/,/g, "")) > 0)} onClick={addFixedCharge}>区画（契約）を追加</button></div><div className="fixed-charge-list"><h3>設定済みの区画（契約）</h3>{configuredCharges.length ? configuredCharges.map(({ item, contract, amount, annualMonth }) => <div className="fixed-charge-list-entry" key={`${contract.lease_contract_unit_id}|${item.asset_meter_sub_item_id}`}><button type="button" className="fixed-charge-list-row" onClick={() => { setDraftItemId(item.asset_meter_sub_item_id); setDraftTenantKey(contract.lease_contract_unit_id); setDraftAmount(String(amount)); setDraftAnnualMonth(annualMonth ?? 1); }}><span><strong>{contractLabel(contract)}</strong><small>{item.sub_item_name}</small></span><span>{formatYen(amount)}{item.calculation_mode === "annual_fixed" ? `／${annualMonth ?? 1}月請求` : "／毎月"}</span></button><button type="button" className="fixed-charge-list-delete" aria-label={`${contractLabel(contract)}の${item.sub_item_name}を削除`} disabled={confirmed} onClick={() => removeFixedCharge(contract, item)}>削除</button></div>) : <p className="empty-state">設定済みの定額請求はありません。</p>}</div><footer><button type="button" className="secondary" onClick={() => setFixedModalOpen(false)}>閉じる</button></footer></section></div>}
     </>
   );
 }
@@ -5642,15 +5668,23 @@ function CustomItemTable(props: {
   };
   // 按分用メーターは計算根拠の表示専用で、合計には入れない。請求先への按分結果のみ加算する。
   const vacantMeters = billableMeters.filter((meter) => !contractFor(meter));
-  const totalRows = vacantMeters.length
-    ? [
-        { label: "総合計", totals: totalsFor(billableMeters, allocationResults) },
-        { label: "空室合計", totals: totalsFor(vacantMeters) },
-        { label: "テナント合計", totals: totalsFor(billableMeters.filter((meter) => Boolean(contractFor(meter))), allocationResults) },
-      ]
-    : [
-        { label: "テナント合計", totals: totalsFor(billableMeters, allocationResults) },
-      ];
+  const nonBillableMeters = billableMeters.filter((meter) => {
+    const contract = contractFor(meter);
+    return contract && !isContractCategoryBillable(contract, category);
+  });
+  const nonBillableAllocations = allocationResults.filter((result) => !isContractCategoryBillable(result.contract, category));
+  const allTotals = totalsFor(billableMeters, allocationResults);
+  const vacantTotals = totalsFor(vacantMeters);
+  const nonBillableTotals = totalsFor(nonBillableMeters, nonBillableAllocations);
+  const tenantTotals = Object.fromEntries(Object.keys(allTotals).map((key) => [key,
+    allTotals[key as keyof typeof allTotals] - vacantTotals[key as keyof typeof vacantTotals] - nonBillableTotals[key as keyof typeof nonBillableTotals],
+  ])) as typeof allTotals;
+  const totalRows = [
+    { label: "総合計", totals: allTotals },
+    { label: "空室合計", totals: vacantTotals },
+    { label: "請求無し合計", totals: nonBillableTotals },
+    { label: "テナント合計", totals: tenantTotals },
+  ];
   const inputTotalDigits = Math.max(orderedMeters[0]?.subItem.input_decimal_digits ?? 1, ...billableMeters.map((meter) => meter.fixedValue ? fractionDigits(meter.fixedValue.usage) : 0));
   const aggregationTotalDigits = usageDigitsForMeters(billableMeters);
   const usageOnlyRows = Array.from(new Map(

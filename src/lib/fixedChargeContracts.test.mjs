@@ -1,0 +1,26 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { isUtilityChargeContract, showsConfiguredFixedCharge } from './fixedChargeContracts.ts';
+
+const contract = (id, unitType = 'office', basics = []) => ({
+  lease_contract_unit_id: id,
+  unit: { unit_type: unitType },
+  basics,
+});
+
+test('基本料画面は設定された契約区画だけを表示する', () => {
+  const concurrent = contract('concurrent', 'office', [{ category: 'electric', amount: 50379 }]);
+  const other = contract('other');
+  assert.equal(showsConfiguredFixedCharge(concurrent, 'electric', 'basic', null, {}), true);
+  assert.equal(showsConfiguredFixedCharge(other, 'electric', 'basic', null, {}), false);
+});
+
+test('アンテナの定額は設定された契約区画だけに残り、後継テナントへ引き継がない', () => {
+  const former = contract('old-contract', 'antenna');
+  const incoming = contract('new-contract', 'antenna');
+  const fixed = { 'old-contract|antenna-electric': 1000 };
+  assert.equal(showsConfiguredFixedCharge(former, 'electric', 'fixed', 'antenna-electric', fixed), true);
+  assert.equal(showsConfiguredFixedCharge(incoming, 'electric', 'fixed', 'antenna-electric', fixed), false);
+  assert.equal(isUtilityChargeContract(former, fixed), true);
+  assert.equal(isUtilityChargeContract(incoming, fixed), false);
+});
