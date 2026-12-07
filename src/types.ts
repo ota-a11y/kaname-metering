@@ -253,6 +253,7 @@ export type MeterSubItem = {
   is_monthly_fixed: boolean;
   calculation_mode: "meter" | "fixed" | "annual_fixed" | "allocated_amount";
   amount_calculation_scope: "meter" | "unit" | "tenant";
+  surcharge_calculation_excluded: boolean;
   variable_price_for_unpriced_only?: boolean;
 };
 

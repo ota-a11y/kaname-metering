@@ -15,6 +15,13 @@ test('基本料画面は設定された契約区画だけを表示する', () =>
   assert.equal(showsConfiguredFixedCharge(other, 'electric', 'basic', null, {}), false);
 });
 
+test('基本料のないアンテナでも同じ分類の定額設定があれば基本料画面に表示する', () => {
+  const antenna = contract('antenna-contract', 'antenna');
+  const fixed = { 'antenna-contract|antenna-electric': 103604 };
+  assert.equal(showsConfiguredFixedCharge(antenna, 'electric', 'basic', null, fixed, ['antenna-electric']), true);
+  assert.equal(showsConfiguredFixedCharge(antenna, 'water', 'basic', null, fixed, ['water-fixed']), false);
+});
+
 test('アンテナの定額は設定された契約区画だけに残り、後継テナントへ引き継がない', () => {
   const former = contract('old-contract', 'antenna');
   const incoming = contract('new-contract', 'antenna');

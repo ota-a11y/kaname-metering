@@ -1463,7 +1463,7 @@ export async function loadMeteringConfiguration(
     client
       .from("asset_meter_sub_item")
       .select(
-        "asset_meter_sub_item_id, category, sub_item_name, sub_item_kind, asset_billing_line_item_id, sort_order, input_mode, input_decimal_digits, aggregation_decimal_digits, usage_rounding_mode, billing_period_pattern_id, invoice_display_unit, monthly_period_start_offset, price_mode, default_unit_price, tax_mode, tax_rounding_mode, show_unit_price_on_invoice, show_usage_on_invoice, is_monthly_fixed, calculation_mode, amount_calculation_scope",
+        "asset_meter_sub_item_id, category, sub_item_name, sub_item_kind, asset_billing_line_item_id, sort_order, input_mode, input_decimal_digits, aggregation_decimal_digits, usage_rounding_mode, billing_period_pattern_id, invoice_display_unit, monthly_period_start_offset, price_mode, default_unit_price, tax_mode, tax_rounding_mode, show_unit_price_on_invoice, show_usage_on_invoice, is_monthly_fixed, calculation_mode, amount_calculation_scope, surcharge_calculation_excluded",
       )
       .eq("asset_id", assetId)
       .order("sort_order"),
@@ -1627,12 +1627,13 @@ export async function saveMeteringSettings(
       is_monthly_fixed: row.sub_item_kind === "custom" && row.calculation_mode !== "meter",
       calculation_mode: row.calculation_mode,
       amount_calculation_scope: row.amount_calculation_scope,
+      surcharge_calculation_excluded: row.surcharge_calculation_excluded,
     }));
   let subItemResult = await client.from("asset_meter_sub_item").upsert(subItemRows)
-    .select("asset_meter_sub_item_id, category, sub_item_name, sub_item_kind, asset_billing_line_item_id, sort_order, input_mode, input_decimal_digits, aggregation_decimal_digits, usage_rounding_mode, billing_period_pattern_id, invoice_display_unit, monthly_period_start_offset, asset_meter_date_setting_id, price_mode, default_unit_price, tax_mode, tax_rounding_mode, show_unit_price_on_invoice, show_usage_on_invoice, is_monthly_fixed, calculation_mode, amount_calculation_scope");
+    .select("asset_meter_sub_item_id, category, sub_item_name, sub_item_kind, asset_billing_line_item_id, sort_order, input_mode, input_decimal_digits, aggregation_decimal_digits, usage_rounding_mode, billing_period_pattern_id, invoice_display_unit, monthly_period_start_offset, asset_meter_date_setting_id, price_mode, default_unit_price, tax_mode, tax_rounding_mode, show_unit_price_on_invoice, show_usage_on_invoice, is_monthly_fixed, calculation_mode, amount_calculation_scope, surcharge_calculation_excluded");
   if (isMissingMeterDateSettingSchema(subItemResult.error)) {
     subItemResult = await client.from("asset_meter_sub_item").upsert(subItemRows.map(({ asset_meter_date_setting_id: _dateSettingId, ...row }) => row))
-      .select("asset_meter_sub_item_id, category, sub_item_name, sub_item_kind, asset_billing_line_item_id, sort_order, input_mode, input_decimal_digits, aggregation_decimal_digits, usage_rounding_mode, billing_period_pattern_id, invoice_display_unit, monthly_period_start_offset, price_mode, default_unit_price, tax_mode, tax_rounding_mode, show_unit_price_on_invoice, show_usage_on_invoice, is_monthly_fixed, calculation_mode, amount_calculation_scope");
+      .select("asset_meter_sub_item_id, category, sub_item_name, sub_item_kind, asset_billing_line_item_id, sort_order, input_mode, input_decimal_digits, aggregation_decimal_digits, usage_rounding_mode, billing_period_pattern_id, invoice_display_unit, monthly_period_start_offset, price_mode, default_unit_price, tax_mode, tax_rounding_mode, show_unit_price_on_invoice, show_usage_on_invoice, is_monthly_fixed, calculation_mode, amount_calculation_scope, surcharge_calculation_excluded");
   }
   fail("小分類設定を保存できませんでした", subItemResult.error);
   const surchargeRows = surcharges.map((row) => ({

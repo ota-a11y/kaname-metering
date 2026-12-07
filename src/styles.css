@@ -961,12 +961,14 @@ td ul {
 .resizable-configuration-table th { position: relative; }
 .configuration-header-stack { display: inline-flex; flex-direction: column; gap: 2px; line-height: 1.25; }
 .configuration-header-stack > span:first-child { font-size: 10px; font-weight: 500; }
-.fixed-charge-modal { width: min(980px, calc(100vw - 32px)); }
-.fixed-charge-form { display: grid; grid-template-columns: minmax(155px, 1fr) minmax(260px, 1.7fr) minmax(140px, .85fr) max-content; gap: 12px; padding: 16px; border-radius: 10px; background: #f7faf8; }
+.configuration-table .configuration-default-group { border-bottom: 1px solid #c9d8d0; font-weight: 700; }
+.configuration-table thead tr:nth-child(2) th { white-space: nowrap; }
+.calculator-modal.fixed-charge-modal { width: min(980px, calc(100vw - 32px)); }
+.fixed-charge-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.7fr) minmax(0, .85fr); gap: 12px; padding: 16px; border-radius: 10px; background: #f7faf8; }
 .fixed-charge-form h3, .fixed-charge-list h3 { grid-column: 1 / -1; margin: 0; }
 .fixed-charge-form label { display: grid; gap: 6px; color: #42554e; font-size: 12px; font-weight: 600; }
 .fixed-charge-form label select, .fixed-charge-form label input { width: 100%; min-width: 0; }
-.fixed-charge-form .primary { grid-column: 4; grid-row: 2; align-self: end; white-space: nowrap; }
+.fixed-charge-form .primary { grid-column: 1 / -1; justify-self: end; white-space: nowrap; }
 .fixed-charge-form .fixed-charge-annual-month { grid-column: 1 / 2; }
 .fixed-charge-list { display: grid; gap: 8px; margin-top: 18px; }
 .fixed-charge-list-entry { display: flex; align-items: stretch; gap: 8px; }

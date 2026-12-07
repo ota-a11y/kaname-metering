@@ -17,8 +17,10 @@ export function showsConfiguredFixedCharge(
   focus: FixedChargeFocus,
   subItemId: string | null,
   fixedCharges: Record<string, number>,
+  fixedSubItemIds: string[] = [],
 ): boolean {
   if (focus === "all") return true;
-  if (focus === "basic") return contract.basics.some((item) => item.category === category);
+  if (focus === "basic") return contract.basics.some((item) => item.category === category)
+    || fixedSubItemIds.some((id) => Number(fixedCharges[`${contract.lease_contract_unit_id}|${id}`] ?? 0) !== 0);
   return subItemId != null && Number(fixedCharges[`${contract.lease_contract_unit_id}|${subItemId}`] ?? 0) !== 0;
 }
