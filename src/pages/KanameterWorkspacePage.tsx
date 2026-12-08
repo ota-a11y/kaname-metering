@@ -80,7 +80,7 @@ import { withPreviousTenantAdvanceEnds } from "../lib/tenantAdvancePeriod";
 import { surchargeConfirmedUsage, surchargeIncludedSubItemRows } from "../lib/surchargeConfirmedUsage";
 import { contractsForBillingPeriod } from "../lib/billingPeriodContracts";
 import { contractOccupancyDates, contractOccupiesUnitAt, turnoverOwnerForDate } from "../lib/turnoverContract";
-import { settlementBillingGroupKey, settlementConfirmedGroupKey } from '../lib/settlementBilling';
+import { settlementBillingGroupKey, settlementConfirmedGroupKey, surchargeConfirmedForGroup } from '../lib/settlementBilling';
 import { groupUsageByRoundingPolicy, roundAllocationResult, roundToDigits } from '../lib/usageAggregation';
 import type { UnitPriceAdjustment } from "../lib/unitPriceAdjustment";
 import type {
@@ -2597,6 +2597,11 @@ export function KanameterWorkspacePage({
                   utilitySettings={utilitySettings}
                   unitPriceCalculations={unitPriceCalculations}
                   monthlyFixedCharges={billableMonthlyFixedCharges}
+                  allocatedUsages={displayedAllocationUsages}
+                  allocatedUsageSettings={allocationUsageSettings}
+                  annualFixedMonths={annualFixedMonths}
+                  onPriceChange={(price) => setSummarySurchargePrices((current) => current[selectedSurcharge.asset_meter_surcharge_id] === price
+                    ? current : { ...current, [selectedSurcharge.asset_meter_surcharge_id]: price })}
                   onSettingsSaved={(settings) => {
                     setSurcharges((current) => current.map((item) => item.asset_meter_surcharge_id === selectedSurcharge.asset_meter_surcharge_id
                       ? { ...item, ...settings }
@@ -3391,8 +3396,9 @@ function SummaryView({
         };
       });
       const totalUsage = custom.reduce((sum, item) => sum + item.usage, 0);
-      const surchargeRow = group.surcharge ? billingRows.find((row) => row.source_kind === "surcharge" && row.source_id === group.surcharge?.asset_meter_surcharge_id) : undefined;
-      const surchargeAmount = group.surcharge ? Number(surchargeRow?.amount ?? 0) : null;
+      const surchargeAmount = group.surcharge
+        ? surchargeConfirmedForGroup(billingRows, group.surcharge.asset_meter_surcharge_id, billingGroupId).amount
+        : null;
       const total = (basicAmount ?? 0) + custom.reduce((sum, item) => sum + item.amount, 0);
       return { enabled, basicEnabled, basicAmount, custom, surchargeAmount, totalUsage, total };
     });
@@ -6107,6 +6113,10 @@ function SurchargeWorkspace({
   utilitySettings,
   unitPriceCalculations,
   monthlyFixedCharges,
+  allocatedUsages,
+  allocatedUsageSettings,
+  annualFixedMonths,
+  onPriceChange,
   onSettingsSaved,
 }: {
   surcharge: MeterSurcharge;
@@ -6123,6 +6133,10 @@ function SurchargeWorkspace({
   utilitySettings: AssetUtilitySetting[];
   unitPriceCalculations: Record<string, MeterUnitPriceCalculation>;
   monthlyFixedCharges: Record<string, number>;
+  allocatedUsages: Record<string, number>;
+  allocatedUsageSettings: Record<string, { digits: number; mode: "floor" | "round" | "ceil" }>;
+  annualFixedMonths: Record<string, number>;
+  onPriceChange: (price: number) => void;
   onSettingsSaved: (settings: Pick<MeterSurcharge, "calculation_scope" | "recovery_inclusive_mode">) => void;
 }) {
   const meters = allMeters.map((meter) => splitAdvanceMeter(meter, chargePeriods[meter.subItem.asset_meter_sub_item_id]).regular);
@@ -6438,6 +6452,30 @@ function SurchargeWorkspace({
   const effectiveTenantUnitPriceExcludingTax = adjustedUnitPriceValue != null && Number.isFinite(adjustedUnitPriceValue) && adjustedUnitPriceValue >= 0
     ? adjustedUnitPriceValue
     : tenantUnitPriceExcludingTax;
+  useEffect(() => {
+    if (effectiveTenantUnitPriceExcludingTax != null) onPriceChange(effectiveTenantUnitPriceExcludingTax);
+  }, [effectiveTenantUnitPriceExcludingTax]);
+  // 集計と同じ確定明細計算を使う。表示用に使用量×単価を再計算しない。
+  const confirmedSurchargeSections = buildMeterAmountSections({
+    contracts: eligibleContracts,
+    meters: allMeters,
+    categorySettings,
+    utilitySettings,
+    subItems,
+    surcharges: [{ ...surcharge, calculation_scope: calculationScope }],
+    surchargePrices: effectiveTenantUnitPriceExcludingTax == null ? {} : { [surcharge.asset_meter_surcharge_id]: effectiveTenantUnitPriceExcludingTax },
+    unitPriceCalculations,
+    billingLineItems: [],
+    monthlyFixedCharges,
+    allocatedUsages,
+    allocatedUsageSettings,
+    annualFixedMonths,
+    billingMonth,
+    chargePeriods,
+  }, tenantAdvances, { [surcharge.asset_meter_surcharge_id]: nextSurchargePrice });
+  const confirmedSurchargeFor = (row: (typeof tenantRows)[number], section: "regular" | "advance") =>
+    surchargeConfirmedForGroup(confirmedSurchargeSections[section], surcharge.asset_meter_surcharge_id,
+      billingGroupKey(row.tenantContracts[0]));
   const currentAdvanceChargeFor = (tenantContracts: ContractUnit[], currentPrice: number | null) => {
     const entry = currentAdvanceByTenant.get(tenantContracts[0]?.contract?.tenant_id ?? "");
     if (!entry || entry.flag.surchargeInclusion !== "current" || entry.flag.surchargePriceMode === "none") return 0;
@@ -6478,12 +6516,16 @@ function SurchargeWorkspace({
     }, 500);
     return () => window.clearTimeout(timer);
   }, [assetId, billingMonth, evidenceLoaded, periodFrom, periodTo, purchaseInvoice, purchaseUsage, surcharge.asset_meter_surcharge_id, effectiveTenantUnitPriceExcludingTax, adjustedUnitPriceValue, carryShortfallForward, adjustmentShortfallExclusive, carriedShortfallExclusive, hotelBuilding, hotelAllocation?.hotelAmount, hotelAllocation?.hotelUsage]);
-  const regularUsageFor = (row: (typeof tenantRows)[number]) => row.usage - (row.tenantContracts[0]?.contract?.tenant_id
-    && currentAdvanceByTenant.get(row.tenantContracts[0].contract.tenant_id)?.flag.surchargeInclusion === "current"
-    ? currentAdvanceByTenant.get(row.tenantContracts[0].contract.tenant_id)?.usage ?? 0 : 0);
+  const regularUsageFor = (row: (typeof tenantRows)[number]) => calculationScope === "tenant"
+    ? confirmedSurchargeFor(row, "regular").usage
+    : row.usage - (row.tenantContracts[0]?.contract?.tenant_id
+      && currentAdvanceByTenant.get(row.tenantContracts[0].contract.tenant_id)?.flag.surchargeInclusion === "current"
+      ? currentAdvanceByTenant.get(row.tenantContracts[0].contract.tenant_id)?.usage ?? 0 : 0);
   const regularSurchargeAmountFor = (row: (typeof tenantRows)[number]) =>
-    calculateSurchargeCharge(row.billableUsage, effectiveTenantUnitPriceExcludingTax, row.excluded);
+    calculationScope === "tenant" ? confirmedSurchargeFor(row, "regular").amount
+      : calculateSurchargeCharge(row.billableUsage, effectiveTenantUnitPriceExcludingTax, row.excluded);
   const advanceSurchargeAmountFor = (row: (typeof tenantRows)[number], usage: number) => {
+    if (calculationScope === "tenant") return confirmedSurchargeFor(row, "advance").amount;
     const flag = currentAdvanceByTenant.get(row.tenantContracts[0]?.contract?.tenant_id ?? "")?.flag;
     if (!flag || flag.surchargePriceMode === "none") return 0;
     const price = flag.surchargePriceMode === "next" ? nextSurchargePrice : effectiveTenantUnitPriceExcludingTax;

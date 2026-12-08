@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { surchargeConfirmedUsage, surchargeIncludedSubItemRows } from './surchargeConfirmedUsage.ts';
+import { surchargeConfirmedForGroup } from './settlementBilling.ts';
 
 test('増額分使用量は電灯・空調の小分類確定値を足し、メーター値を再集計しない', () => {
   const rows = [
@@ -18,4 +19,13 @@ test('対象外の小分類は増額分の回収額と使用量に含めない',
     { category: 'electric', source_kind: 'surcharge', source_id: 'surcharge', amount: 300, usage_amount: 120 },
   ];
   assert.deepEqual(surchargeIncludedSubItemRows(rows, new Set(['antenna'])), [rows[1]]);
+});
+
+test('増額分画面は集計と同じ確定明細の金額を使い、単価から再計算しない', () => {
+  const confirmed = [{
+    source_kind: 'surcharge', source_id: 'increase', meter_reading_contract_id: 'group-1',
+    tenant_id: 'tenant-1', usage_amount: 610.6, amount: 6181,
+  }];
+  assert.equal(Math.ceil(610.6 * 10.12), 6180);
+  assert.deepEqual(surchargeConfirmedForGroup(confirmed, 'increase', 'group-1'), { usage: 610.6, amount: 6181 });
 });
