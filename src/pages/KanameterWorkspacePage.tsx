@@ -6256,7 +6256,7 @@ function SurchargeWorkspace({
     inputs[currentIndex + 1]?.focus();
     inputs[currentIndex + 1]?.select();
   };
-  const eligibleContracts = contracts.filter((row) => ["office", "warehouse", "storage", "signage"].includes((row.unit?.unit_type ?? "").toLowerCase()));
+  const eligibleContracts = contracts.filter((row) => isUtilityChargeContract(row, monthlyFixedCharges));
   const surchargeTenantKey = (contract: ContractUnit) => contract.contract?.tenant_id ?? billingGroupKey(contract);
   const tenantOrder = new Map<string, number>();
   eligibleContracts.forEach((contract) => { const key = surchargeTenantKey(contract); if (!tenantOrder.has(key)) tenantOrder.set(key, tenantOrder.size); });
