@@ -80,7 +80,7 @@ import { withPreviousTenantAdvanceEnds } from "../lib/tenantAdvancePeriod";
 import { surchargeConfirmedUsage, surchargeIncludedSubItemRows } from "../lib/surchargeConfirmedUsage";
 import { contractsForBillingPeriod } from "../lib/billingPeriodContracts";
 import { contractOccupancyDates, contractOccupiesUnitAt, turnoverOwnerForDate } from "../lib/turnoverContract";
-import { settlementBillingGroupKey, settlementConfirmedGroupKey, surchargeConfirmedForGroup } from '../lib/settlementBilling';
+import { confirmedTenantGroups, settlementBillingGroupKey, settlementConfirmedGroupKey, surchargeConfirmedForGroup, surchargeConfirmedTotalUsageForGroup, surchargeConfirmedUsageForGroups } from '../lib/settlementBilling';
 import { groupUsageByRoundingPolicy, roundAllocationResult, roundToDigits } from '../lib/usageAggregation';
 import type { UnitPriceAdjustment } from "../lib/unitPriceAdjustment";
 import type {
@@ -546,11 +546,18 @@ function buildConfirmedMeterAmounts({
       const excludedUnitIds = new Set(billableContracts.flatMap((contract) =>
         contractIsSurchargeExcluded(contract) && contract.unit?.unit_id ? [contract.unit.unit_id] : [],
       ));
+      // 増額分の契約単位使用量は、先に確定した各小分類行の合計を唯一の正とする。
+      // メーターごとの丸め値を足すと、小分類確定値 574.2 + 36.4 = 610.6 が 610.7 になり得る。
+      const confirmedSubItemUsage = surchargeConfirmedTotalUsageForGroup(rows, category, groupId,
+        new Set(subItems.filter((item) => item.surcharge_calculation_excluded).map((item) => item.asset_meter_sub_item_id)));
+      const hasMeterSurchargeExclusions = meters.some((meter) => meter.subItem.category === category
+        && !includesSurchargeBilling(meter.surcharge_exclusion_mode));
+      const tenantSurchargeUsage = hasMeterSurchargeExclusions ? surchargeBillableUsage : confirmedSubItemUsage;
       const surchargeUsage = !surcharge
         ? 0
         : surcharge.calculation_scope === "unit"
           ? Array.from(surchargeBillableUsageByUnit.entries()).reduce((sum, [unitId, usage]) => sum + (excludedUnitIds.has(unitId) ? 0 : usage), 0)
-          : billableContracts.some(contractIsSurchargeExcluded) ? 0 : surchargeBillableUsage;
+          : billableContracts.some(contractIsSurchargeExcluded) ? 0 : tenantSurchargeUsage;
       const surchargeAmount = !surcharge
         ? 0
         : surcharge.calculation_scope === "unit"
@@ -558,7 +565,7 @@ function buildConfirmedMeterAmounts({
               (sum, [unitId, usage]) => sum + calculateSurchargeCharge(usage, surchargePrice ?? null, excludedUnitIds.has(unitId)),
               0,
             )
-          : calculateSurchargeCharge(surchargeBillableUsage, surchargePrice ?? null, billableContracts.some(contractIsSurchargeExcluded));
+          : calculateSurchargeCharge(tenantSurchargeUsage, surchargePrice ?? null, billableContracts.some(contractIsSurchargeExcluded));
       if (surcharge) rows.push({
         ...shared,
         category,
@@ -983,6 +990,7 @@ export function KanameterWorkspacePage({
   const [managedMeters, setManagedMeters] = useState<MeterReadingRow[]>([]);
   const [meterTags, setMeterTags] = useState<MeterTag[]>([]);
   const [meterTagFilter, setMeterTagFilter] = useState("");
+  const [meterViewMode, setMeterViewMode] = useState<'reference' | 'input'>('reference');
   const [usageOnly, setUsageOnly] = useState(false);
   const [units, setUnits] = useState<MeterUnitOption[]>([]);
   const [meterSettingsItemId, setMeterSettingsItemId] = useState<string | null>(null);
@@ -2229,6 +2237,27 @@ export function KanameterWorkspacePage({
     }
   }, [activeCategory, billingMonth, categorySettings, utilitySettings]);
 
+  // 集計と増額分の表示は同じ確定明細を参照する。各画面で別々に作り直さない。
+  const sharedDraftWarnings: string[] = [];
+  let sharedConfirmedSections: ReturnType<typeof buildMeterAmountSections> | null = null;
+  let sharedConfirmedError: Error | null = null;
+  if (!loading && (mainTab === 'summary' || selectedSurcharge)) {
+    try {
+      sharedConfirmedSections = buildMeterAmountSections({
+        contracts: periodContracts,
+        meters: currentCalculationMeters,
+        categorySettings, utilitySettings, subItems, surcharges,
+        surchargePrices: summarySurchargePrices, unitPriceCalculations,
+        billingLineItems: [], monthlyFixedCharges: billableMonthlyFixedCharges,
+        allocatedUsages: displayedAllocationUsages, allocatedUsageSettings: allocationUsageSettings,
+        annualFixedMonths, billingMonth, chargePeriods: allChargePeriods,
+        draftWarnings: sharedDraftWarnings,
+      }, tenantAdvances, nextSummarySurchargePrices);
+    } catch (reason) {
+      sharedConfirmedError = reason instanceof Error ? reason : new Error(String(reason));
+    }
+  }
+
   return (
     <div className={`workspace-shell ${utilityClass} ${sidebarPinned ? "sidebar-pinned" : "sidebar-unpinned"}`}>
       <aside className="building-sidebar">
@@ -2433,9 +2462,13 @@ export function KanameterWorkspacePage({
             setMeterSettingsItemId(null);
             setSelectedItemId('');
           }} />
-        ) : mainTab === "summary" ? (
+        ) : mainTab === "summary" ? sharedConfirmedError ? (
+          <div className="alert warning" role="alert">集計を表示できませんでした: {sharedConfirmedError.message}</div>
+        ) : (
           <SummaryErrorBoundary billingMonth={billingMonth}>
           <SummaryView
+            amountSections={sharedConfirmedSections!}
+            draftWarnings={sharedDraftWarnings}
             assetId={assetId}
             billingMonth={billingMonth}
             categorySettings={categorySettings}
@@ -2517,6 +2550,10 @@ export function KanameterWorkspacePage({
                 )}
                 {selectedSubItem?.sub_item_kind === "custom" && !selectedSubItem.is_monthly_fixed && (
                   <div className="inspection-view-options">
+                    <div className="meter-view-switch" role="group" aria-label="検針画面の表示方法">
+                      <button type="button" className={meterViewMode === 'input' ? 'active' : ''} aria-pressed={meterViewMode === 'input'} onClick={() => setMeterViewMode('input')}>入力用</button>
+                      <button type="button" className={meterViewMode === 'reference' ? 'active' : ''} aria-pressed={meterViewMode === 'reference'} onClick={() => setMeterViewMode('reference')}>参照用</button>
+                    </div>
                     <label className="inspection-tag-filter">
                       <span>タグ</span>
                       <select value={meterTagFilter} onChange={(event) => setMeterTagFilter(event.target.value)}>
@@ -2578,8 +2615,11 @@ export function KanameterWorkspacePage({
             <section
               className={`workspace-body ${selectedSurcharge ? "with-evidence" : ""}`}
             >
-              {selectedSurcharge ? (
+              {selectedSurcharge ? sharedConfirmedError ? (
+                <div className="alert warning" role="alert">増額分を表示できませんでした: {sharedConfirmedError.message}</div>
+              ) : (
                 <SurchargeWorkspace
+                  confirmedSurchargeSections={sharedConfirmedSections!}
                   key={`${assetId}-${billingMonth}-${selectedSurcharge.asset_meter_surcharge_id}`}
                   surcharge={selectedSurcharge}
                   assetId={assetId}
@@ -2651,6 +2691,7 @@ export function KanameterWorkspacePage({
                   />
                 ) : selectedSubItem && selectedUtilitySetting?.billing_frequency !== "monthly" && selectedSubItem.invoice_display_unit === "monthly_lines" ? (
                   <MonthlyMeterReadingTable
+                    viewMode={meterViewMode}
                     assetId={assetId}
                     billingMonth={billingMonth}
                     startOffset={selectedSubItem.monthly_period_start_offset}
@@ -2673,6 +2714,7 @@ export function KanameterWorkspacePage({
                   />
                 ) : selectedSubItem ? (<>
                   <CustomItemTable
+                    viewMode={meterViewMode}
                     billingMonth={billingMonth}
                     meters={displayedReadingMeters}
                     contracts={readingSubItemContracts}
@@ -3307,6 +3349,8 @@ class SummaryErrorBoundary extends Component<{ billingMonth: string; children: R
 }
 
 function SummaryView({
+  amountSections,
+  draftWarnings,
   assetId,
   billingMonth,
   categorySettings,
@@ -3325,6 +3369,8 @@ function SummaryView({
   allocatedUsageSettings,
   columnStorageUserId,
 }: {
+  amountSections: ReturnType<typeof buildMeterAmountSections>;
+  draftWarnings: string[];
   assetId: string;
   billingMonth: string;
   categorySettings: MeterCategorySetting[];
@@ -3343,7 +3389,6 @@ function SummaryView({
   allocatedUsageSettings: Record<string, { digits: number; mode: "floor" | "round" | "ceil" }>;
   columnStorageUserId: string;
 }) {
-  const draftWarnings: string[] = [];
   const categoryColumns = categories.map((category) => {
     const setting = categorySettings.find((row) => row.category === category);
     const basic = setting?.is_basic_billable ? subItems.find((item) => item.category === category && item.sub_item_kind === "basic") : undefined;
@@ -3359,28 +3404,9 @@ function SummaryView({
   );
   // 小分類画面・集計・増額分・請求連携が参照する共通の確定明細。
   // 集計画面ではここで確定した使用量・税抜金額を再計算せず、そのまま表示・加算する。
-  const amountSections = buildMeterAmountSections({
-    contracts: eligibleContracts,
-    meters,
-    categorySettings,
-    utilitySettings,
-    subItems,
-    surcharges,
-    surchargePrices,
-    unitPriceCalculations,
-    billingLineItems: [],
-    monthlyFixedCharges,
-    allocatedUsages,
-    allocatedUsageSettings,
-    billingMonth,
-    chargePeriods,
-    draftWarnings,
-  }, tenantAdvances, nextSurchargePrices);
-  const summaryRowsFor = (confirmedRows: ConfirmedMeterAmount[]) => Array.from(new Set(confirmedRows.map(settlementConfirmedGroupKey))).map((billingGroupId) => {
-    const tenantContracts = eligibleContracts.filter((row) => billingGroupKey(row) === billingGroupId);
-    const billingRows = confirmedRows.filter((row) =>
-      settlementConfirmedGroupKey(row) === billingGroupId,
-    );
+  const summaryRowsFor = (confirmedRows: ConfirmedMeterAmount[]) => {
+    return confirmedTenantGroups(confirmedRows, eligibleContracts.map((contract) => contract.contract?.tenant_id)).map(({ tenantId, rows: billingRows }) => {
+    const tenantContracts = eligibleContracts.filter((row) => row.contract?.tenant_id === tenantId);
     const groups = categoryColumns.map((group) => {
       const billableContracts = tenantContracts.filter((contract) => isContractCategoryBillable(contract, group.category));
       const enabled = billableContracts.length > 0;
@@ -3397,20 +3423,22 @@ function SummaryView({
       });
       const totalUsage = custom.reduce((sum, item) => sum + item.usage, 0);
       const surchargeAmount = group.surcharge
-        ? surchargeConfirmedForGroup(billingRows, group.surcharge.asset_meter_surcharge_id, billingGroupId).amount
+        ? billingRows.filter((row) => row.source_kind === 'surcharge' && row.source_id === group.surcharge?.asset_meter_surcharge_id)
+          .reduce((sum, row) => sum + Number(row.amount ?? 0), 0)
         : null;
       const total = (basicAmount ?? 0) + custom.reduce((sum, item) => sum + item.amount, 0);
       return { enabled, basicEnabled, basicAmount, custom, surchargeAmount, totalUsage, total };
     });
     return {
-      tenantId: billingGroupId,
-      tenantName: billingGroupTenantName(tenantContracts[0]),
+      tenantId,
+      tenantName: tenantContracts[0]?.contract?.tenant?.tenant_name ?? billingRows[0]?.tenant_name ?? '—',
       tenantContracts,
       floors: Array.from(new Set(tenantContracts.map((row) => formatFloor(row.unit?.floor_label)).filter((value) => value && value !== "—"))).join("・") || "—",
       groups,
       total: groups.reduce((sum, group) => sum + group.total + (group.surchargeAmount ?? 0), 0),
     };
-  });
+    });
+  };
   const summaryRows = summaryRowsFor(amountSections.regular);
   const advanceSummaryRows = summaryRowsFor(amountSections.advance);
   const summaryColumnGroups = [
@@ -5063,6 +5091,7 @@ function BasicChargeTable({
 }
 
 function MonthlyMeterReadingTable({
+  viewMode,
   assetId,
   billingMonth,
   startOffset,
@@ -5083,6 +5112,7 @@ function MonthlyMeterReadingTable({
   onStatusChanged,
   onError,
 }: {
+  viewMode: 'reference' | 'input';
   assetId: string;
   billingMonth: string;
   startOffset: number;
@@ -5160,6 +5190,7 @@ function MonthlyMeterReadingTable({
     };
   }));
   return <CustomItemTable
+    viewMode={viewMode}
     billingMonth={billingMonth} meters={monthlyMeters} contracts={contracts} category={category}
     lineItemId={lineItemId} unitPriceOverride={unitPriceOverride} defaultUnitPrice={defaultUnitPrice}
     defaultPriceMode={defaultPriceMode} variablePriceForUnpricedOnly={variablePriceForUnpricedOnly}
@@ -5313,6 +5344,7 @@ function expandExchangeMeterRows(
 }
 
 function CustomItemTable(props: {
+  viewMode?: 'reference' | 'input';
   billingMonth: string;
   meters: MeterReadingRow[];
   contracts: ContractUnit[];
@@ -5350,6 +5382,7 @@ function CustomItemTable(props: {
   layoutMeters?: MeterReadingRow[];
 }) {
   const {
+    viewMode = 'reference',
     billingMonth, meters, contracts, turnoverContracts, turnoverPeriod, turnoverDemo, category,
     billingFrequency, lineItemId, unitPriceOverride, defaultUnitPrice, defaultPriceMode,
     variablePriceForUnpricedOnly, taxMode, amountCalculationScope, taxRoundingMode, values,
@@ -5731,6 +5764,51 @@ function CustomItemTable(props: {
       digits: meter.subItem.aggregation_decimal_digits,
     };
   });
+  if (viewMode === 'input') {
+    const inputMeters = [...meters].sort((left, right) => left.sort_order - right.sort_order
+      || left.meter_code.localeCompare(right.meter_code, 'ja-JP', { numeric: true })
+      || left.asset_meter_id.localeCompare(right.asset_meter_id));
+    const focusAdjacent = (event: KeyboardEvent<HTMLInputElement>) => {
+      if (!['Enter', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
+      event.preventDefault();
+      const inputs = Array.from(event.currentTarget.closest('table')?.querySelectorAll<HTMLInputElement>('input.reading-input:not(:disabled)') ?? []);
+      const index = inputs.indexOf(event.currentTarget);
+      const next = inputs[index + (event.key === 'ArrowUp' ? -1 : 1)];
+      next?.focus(); next?.select();
+    };
+    return <div className="table-wrap meter-input-table-wrap"><table className="workspace-data-table meter-input-table">
+      <thead><tr><th>メーター番号</th><th>テナント名</th><th>階</th><th>区画</th><th>前回値</th><th>今回入力</th><th>使用量</th><th>保存</th></tr></thead>
+      <tbody>{inputMeters.map((meter) => {
+        const locations = meter.assignments.map((assignment) => {
+          const contract = contracts.find((candidate) => assignment.tenant_id
+            ? candidate.contract?.tenant_id === assignment.tenant_id
+            : candidate.unit?.unit_id === assignment.unit_id || candidate.member_unit_ids?.includes(assignment.unit_id));
+          return {
+            tenant: contract?.contract?.tenant?.tenant_name ?? (meter.is_rate_source ? '共通' : '空室'),
+            floor: assignment.unit?.floor_label ? formatFloor(assignment.unit.floor_label) : '—',
+            unit: assignment.unit?.unit_name || assignment.unit?.unit_code || '—',
+          };
+        });
+        const labels = (key: keyof (typeof locations)[number]) => [...new Set(locations.map((location) => location[key]))].join('・')
+          || (key === 'tenant' && meter.is_rate_source ? '共通' : '—');
+        const readingMode = effectiveInputMode(meter) === 'reading';
+        const locked = (confirmed && !(turnoverDemo && meter.turnoverPart)) || Boolean(meter.specialCalculation) || turnoverMeterIds.has(meter.asset_meter_id);
+        const savedState = saveStates[meter.asset_meter_id] ?? (meter.entry ? 'saved' : 'idle');
+        const previous = meter.entry?.previous_reading;
+        return <tr key={meter.asset_meter_id}>
+          <td><strong>{meter.tag && <span className="meter-tag-badge" style={{ backgroundColor: meter.tag.color, color: readableTextColor(meter.tag.color) }}>{meter.tag.tag_name}</span>}{meter.meter_label || meter.meter_code}</strong></td>
+          <td>{labels('tenant')}{meter.turnoverPart && <span className="turnover-period-note">{turnoverTenantSuffix(meter.turnoverPart)}</span>}</td>
+          <td>{labels('floor')}</td><td>{labels('unit')}</td>
+          <td className="numeric">{meter.exchangePart?.side === 'new'
+            ? <input className="reading-input" inputMode="decimal" aria-label={`${meter.meter_code}の設置時指針`} disabled={confirmed} value={exchangeReadingDrafts?.[meter.exchangePart.originalMeterId]?.installed ?? String(previous ?? '')} onChange={(event) => onExchangeInstalledChange?.(meter, event.target.value)} onBlur={() => onExchangeInstalledBlur?.(meter)} onKeyDown={focusAdjacent} />
+            : readingMode && previous != null ? formatUsage(Number(previous), meterReadingDecimalDigits(meter)) : '—'}</td>
+          <td className="reading-entry-cell"><input className="reading-input" inputMode="decimal" aria-label={`${meter.meter_code}の今回入力`} disabled={locked} value={values[meter.asset_meter_id] ?? ''} onChange={(event) => onChange(meter, event.target.value)} onBlur={() => onBlur(meter)} onKeyDown={focusAdjacent} /></td>
+          <td className="numeric">{meter.entry?.usage_amount == null ? '—' : formatUsage(Number(meter.entry.usage_amount), meter.subItem.aggregation_decimal_digits)}</td>
+          <td>{savedState === 'saving' ? '保存中' : savedState === 'error' ? 'エラー' : savedState === 'saved' ? '保存済み' : '—'}</td>
+        </tr>;
+      })}</tbody>
+    </table></div>;
+  }
   return (
     <>
       {usageOnly ? <div className="table-wrap"><ResizableTable className="workspace-data-table usage-only-table" storageKey="readings-usage-only" storageUserId={columnStorageUserId} columnGroups={[
@@ -6099,6 +6177,7 @@ function formatComparison(value: number | null) {
   return value == null || !Number.isFinite(value) ? "—" : `${value.toFixed(1)}%`;
 }
 function SurchargeWorkspace({
+  confirmedSurchargeSections,
   surcharge,
   assetId,
   hotelBuilding,
@@ -6119,6 +6198,7 @@ function SurchargeWorkspace({
   onPriceChange,
   onSettingsSaved,
 }: {
+  confirmedSurchargeSections: ReturnType<typeof buildMeterAmountSections>;
   surcharge: MeterSurcharge;
   assetId: string;
   hotelBuilding: HotelAllocationBuilding | null;
@@ -6282,6 +6362,21 @@ function SurchargeWorkspace({
   const excludedSubItemIds = new Set(subItems.filter((item) => item.surcharge_calculation_excluded).map((item) => item.asset_meter_sub_item_id));
   const subItemIds = Array.from(new Set(surchargeMeters.map((meter) => meter.subItem.asset_meter_sub_item_id))).filter((id) => !excludedSubItemIds.has(id));
   const aggregationDigits = Math.max(0, ...surchargeMeters.map((meter) => meter.subItem.aggregation_decimal_digits));
+  const confirmedUsageRowsFor = (purpose: 'all' | 'denominator' | 'billing') => buildMeterAmountSections({
+    contracts: eligibleContracts,
+    meters: purpose === 'all' ? allMeters : allMeters.filter((meter) => purpose === 'denominator'
+      ? includesSurchargeDenominator(meter.surcharge_exclusion_mode)
+      : includesSurchargeBilling(meter.surcharge_exclusion_mode)),
+    categorySettings, utilitySettings, subItems, surcharges: [], surchargePrices: {},
+    unitPriceCalculations, billingLineItems: [], monthlyFixedCharges,
+    allocatedUsages, allocatedUsageSettings, annualFixedMonths, billingMonth, chargePeriods,
+  }, tenantAdvances).regular;
+  // 集計と同じ入力全体で小分類明細を一度確定する。対象行だけに絞った再計算は丸めを変えてしまう。
+  const confirmedUsageRows = confirmedUsageRowsFor('all');
+  const denominatorUsageRows = allMeters.some((meter) => !includesSurchargeDenominator(meter.surcharge_exclusion_mode))
+    ? confirmedUsageRowsFor('denominator') : confirmedUsageRows;
+  const billingUsageRows = allMeters.some((meter) => !includesSurchargeBilling(meter.surcharge_exclusion_mode))
+    ? confirmedUsageRowsFor('billing') : confirmedUsageRows;
   const currentAdvanceRows = surchargeIncludedSubItemRows(buildMeterAmountSections({
     contracts: eligibleContracts, meters: allMeters, categorySettings, utilitySettings, subItems,
     surcharges: [], surchargePrices: {}, unitPriceCalculations, billingLineItems: [], monthlyFixedCharges,
@@ -6329,20 +6424,21 @@ function SurchargeWorkspace({
       contract.unit?.unit_id && unitIds.has(contract.unit.unit_id)
       && (!contract.contract?.tenant_id || tenantIds.has(contract.contract.tenant_id)));
     if (!targetContracts.length) return 0;
-    // 小分類の確定明細を唯一の使用量ソースにする。増額分独自のメーター集計・丸めは行わない。
-    const selectedMeters = allMeters.filter((meter) =>
-      meter.subItem.asset_meter_sub_item_id === item.asset_meter_sub_item_id
-      && (purpose === 'all' || (purpose === 'denominator'
+    if (calculationScope === 'unit') {
+      const selectedMeters = allMeters.filter((meter) => purpose === 'all' || (purpose === 'denominator'
         ? includesSurchargeDenominator(meter.surcharge_exclusion_mode)
-        : includesSurchargeBilling(meter.surcharge_exclusion_mode))));
-    const rows = buildConfirmedMeterAmounts({
-      contracts: targetContracts,
-      meters: selectedMeters.map((meter) => splitAdvanceMeter(meter, chargePeriods[meter.subItem.asset_meter_sub_item_id]).regular),
-      categorySettings, utilitySettings,
-      subItems: [item], surcharges: [], surchargePrices: {}, unitPriceCalculations,
-      billingLineItems: [], monthlyFixedCharges, billingMonth, chargePeriods,
-    });
-    return surchargeConfirmedUsage(rows, item.asset_meter_sub_item_id);
+        : includesSurchargeBilling(meter.surcharge_exclusion_mode)));
+      const rows = buildMeterAmountSections({
+        contracts: targetContracts, meters: selectedMeters, categorySettings, utilitySettings,
+        subItems, surcharges: [], surchargePrices: {}, unitPriceCalculations,
+        billingLineItems: [], monthlyFixedCharges, allocatedUsages, allocatedUsageSettings,
+        annualFixedMonths, billingMonth, chargePeriods,
+      }, tenantAdvances).regular;
+      return surchargeConfirmedUsage(rows, item.asset_meter_sub_item_id);
+    }
+    const rows = purpose === 'denominator' ? denominatorUsageRows : purpose === 'billing' ? billingUsageRows : confirmedUsageRows;
+    const groupKeys = new Set(targetContracts.map(billingGroupKey));
+    return surchargeConfirmedUsageForGroups(rows, item.asset_meter_sub_item_id, groupKeys);
   };
   const usageForUnitIds = (unitIds: Set<string>, purpose: 'denominator' | 'billing', tenantIds: Set<string>) => subItemIds.reduce((total, subItemId) => {
     const itemMeters = surchargeMeters.filter((meter) => meter.subItem.asset_meter_sub_item_id === subItemId);
@@ -6455,24 +6551,7 @@ function SurchargeWorkspace({
   useEffect(() => {
     if (effectiveTenantUnitPriceExcludingTax != null) onPriceChange(effectiveTenantUnitPriceExcludingTax);
   }, [effectiveTenantUnitPriceExcludingTax]);
-  // 集計と同じ確定明細計算を使う。表示用に使用量×単価を再計算しない。
-  const confirmedSurchargeSections = buildMeterAmountSections({
-    contracts: eligibleContracts,
-    meters: allMeters,
-    categorySettings,
-    utilitySettings,
-    subItems,
-    surcharges: [{ ...surcharge, calculation_scope: calculationScope }],
-    surchargePrices: effectiveTenantUnitPriceExcludingTax == null ? {} : { [surcharge.asset_meter_surcharge_id]: effectiveTenantUnitPriceExcludingTax },
-    unitPriceCalculations,
-    billingLineItems: [],
-    monthlyFixedCharges,
-    allocatedUsages,
-    allocatedUsageSettings,
-    annualFixedMonths,
-    billingMonth,
-    chargePeriods,
-  }, tenantAdvances, { [surcharge.asset_meter_surcharge_id]: nextSurchargePrice });
+  // 表示する使用量・金額は集計と共通の確定明細から読む。
   const confirmedSurchargeFor = (row: (typeof tenantRows)[number], section: "regular" | "advance") =>
     surchargeConfirmedForGroup(confirmedSurchargeSections[section], surcharge.asset_meter_surcharge_id,
       billingGroupKey(row.tenantContracts[0]));
