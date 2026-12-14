@@ -22,6 +22,7 @@ import type {
 } from "../types";
 import { latestUnitPriceAdjustments, type UnitPriceAdjustment } from "./unitPriceAdjustment";
 import { exchangeUsage } from "./meterLifecycle";
+import { loadPurchaseDetail, loadPurchaseSource } from "./surchargePurchaseSource";
 
 export async function loadUtilityTariff(
   client: SupabaseClient,
@@ -1321,12 +1322,26 @@ export async function loadSurchargeEvidence(
   fail("増額分の仕入データを読み込めませんでした", error);
   fail("前月の回収不足額を読み込めませんでした", previous.error);
   const previousCarryover = previous.data?.carry_shortfall_forward ? Number(previous.data.shortfall_amount_exclusive ?? 0) : 0;
+  const source = await loadPurchaseSource(client, surchargeId);
+  const reference = source.input_method === 'detail' ? await loadPurchaseDetail(client, assetId, billingMonth, source) : null;
   return {
     ...(data ?? { unit_price: null, purchase_period_start: null, purchase_period_end: null, purchase_usage: null, purchase_amount_inclusive: null, adjusted_unit_price: null, carry_shortfall_forward: false, shortfall_amount_exclusive: 0, carried_shortfall_exclusive: null }),
+    manual_purchase_period_start: data?.purchase_period_start ?? null,
+    manual_purchase_period_end: data?.purchase_period_end ?? null,
+    manual_purchase_usage: data?.purchase_usage ?? null,
+    manual_purchase_amount_inclusive: data?.purchase_amount_inclusive ?? null,
+    purchase_source: source,
+    purchase_reference_found: Boolean(reference),
+    ...(reference ? {
+      purchase_period_start: reference.purchase_period_start,
+      purchase_period_end: reference.purchase_period_end,
+      purchase_usage: reference.purchase_usage,
+      purchase_amount_inclusive: reference.purchase_amount_inclusive,
+    } : {}),
     carryover_amount_exclusive: Number(data?.carried_shortfall_exclusive ?? 0) > 0
       ? Number(data?.carried_shortfall_exclusive)
       : previousCarryover,
-  } as { unit_price: number | null; purchase_period_start: string | null; purchase_period_end: string | null; purchase_usage: number | null; purchase_amount_inclusive: number | null; adjusted_unit_price: number | null; carry_shortfall_forward: boolean; shortfall_amount_exclusive: number; carried_shortfall_exclusive: number; carryover_amount_exclusive: number };
+  } as { unit_price: number | null; purchase_period_start: string | null; purchase_period_end: string | null; purchase_usage: number | null; purchase_amount_inclusive: number | null; adjusted_unit_price: number | null; carry_shortfall_forward: boolean; shortfall_amount_exclusive: number; carried_shortfall_exclusive: number; carryover_amount_exclusive: number; manual_purchase_period_start: string | null; manual_purchase_period_end: string | null; manual_purchase_usage: number | null; manual_purchase_amount_inclusive: number | null; purchase_reference_found: boolean; purchase_source: Awaited<ReturnType<typeof loadPurchaseSource>> };
 }
 
 export async function saveSurchargeEvidence(

@@ -64,6 +64,7 @@ import {
   updateMeterTag,
 } from "../lib/meteringRepository";
 import { supabase } from "../lib/supabase";
+import { loadElectricContracts, loadPurchaseDetail, manualPurchaseSource, processingMonth, savePurchaseSource, type PurchaseDetail, type PurchaseSource } from "../lib/surchargePurchaseSource";
 import { loadHotelAllocationDraft, loadHotelAllocationSettings, waitForHotelAllocationWrites, type SavedHotelAllocationSettings } from '../lib/hotelAllocationRepository';
 import { SpecialCalculations } from './SpecialCalculations';
 import { HotelUtilityAllocation } from './HotelUtilityAllocation';
@@ -6237,6 +6238,13 @@ function SurchargeWorkspace({
   const [periodTo, setPeriodTo] = useState(storedEvidence.periodTo ?? "");
   const [purchaseUsage, setPurchaseUsage] = useState(storedEvidence.purchaseUsage ?? "");
   const [purchaseInvoice, setPurchaseInvoice] = useState(storedEvidence.purchaseInvoice ?? "");
+  const [purchaseSource, setPurchaseSource] = useState<PurchaseSource>(manualPurchaseSource);
+  const [purchaseSourceDraft, setPurchaseSourceDraft] = useState<PurchaseSource>(manualPurchaseSource);
+  const [electricContracts, setElectricContracts] = useState<Array<{ external_contract_id: string; contract_name: string; supplier: string }>>([]);
+  const [previewDetail, setPreviewDetail] = useState<PurchaseDetail | null>(null);
+  const [activeDetail, setActiveDetail] = useState<PurchaseDetail | null>(null);
+  const [previewError, setPreviewError] = useState("");
+  const [settingsError, setSettingsError] = useState("");
   const [adjustedUnitPrice, setAdjustedUnitPrice] = useState("");
   const [carryShortfallForward, setCarryShortfallForward] = useState(false);
   const [carriedShortfallExclusive, setCarriedShortfallExclusive] = useState(0);
@@ -6327,10 +6335,12 @@ function SurchargeWorkspace({
     void loadSurchargeEvidence(supabase!, assetId, billingMonth, surcharge.asset_meter_surcharge_id)
       .then((saved) => {
         if (!active || !saved) return;
-        setPeriodFrom(saved.purchase_period_start ?? "");
-        setPeriodTo(saved.purchase_period_end ?? "");
-        setPurchaseUsage(saved.purchase_usage == null ? "" : String(saved.purchase_usage));
-        setPurchaseInvoice(saved.purchase_amount_inclusive == null ? "" : String(saved.purchase_amount_inclusive));
+        setPeriodFrom(saved.manual_purchase_period_start ?? "");
+        setPeriodTo(saved.manual_purchase_period_end ?? "");
+        setPurchaseUsage(saved.manual_purchase_usage == null ? "" : String(saved.manual_purchase_usage));
+        setPurchaseInvoice(saved.manual_purchase_amount_inclusive == null ? "" : String(saved.manual_purchase_amount_inclusive));
+        setPurchaseSource(saved.purchase_source);
+        setPurchaseSourceDraft(saved.purchase_source);
         setAdjustedUnitPrice(saved.adjusted_unit_price == null ? "" : String(saved.adjusted_unit_price));
         setCarryShortfallForward(Boolean(saved.carry_shortfall_forward));
         setCarriedShortfallExclusive(Number(saved.carryover_amount_exclusive ?? 0));
@@ -6339,6 +6349,32 @@ function SurchargeWorkspace({
       .finally(() => { if (active) setEvidenceLoaded(true); });
     return () => { active = false; };
   }, [assetId, billingMonth, surcharge.asset_meter_surcharge_id]);
+  useEffect(() => {
+    let active = true;
+    void loadElectricContracts(supabase!, assetId)
+      .then((contracts) => { if (active) setElectricContracts(contracts); })
+      .catch((reason) => { if (active) setPreviewError(reason instanceof Error ? reason.message : String(reason)); });
+    return () => { active = false; };
+  }, [assetId]);
+  useEffect(() => {
+    let active = true;
+    setPreviewDetail(null);
+    setPreviewError('');
+    if (!purchaseSourceDraft.external_contract_id) return () => { active = false; };
+    void loadPurchaseDetail(supabase!, assetId, billingMonth, purchaseSourceDraft)
+      .then((detail) => { if (active) setPreviewDetail(detail); })
+      .catch((reason) => { if (active) setPreviewError(reason instanceof Error ? reason.message : String(reason)); });
+    return () => { active = false; };
+  }, [assetId, billingMonth, purchaseSourceDraft]);
+  useEffect(() => {
+    let active = true;
+    setActiveDetail(null);
+    if (purchaseSource.input_method !== 'detail') return () => { active = false; };
+    void loadPurchaseDetail(supabase!, assetId, billingMonth, purchaseSource)
+      .then((detail) => { if (active) setActiveDetail(detail); })
+      .catch((reason) => { if (active) setPreviewError(reason instanceof Error ? reason.message : String(reason)); });
+    return () => { active = false; };
+  }, [assetId, billingMonth, purchaseSource]);
   useEffect(() => {
     localStorage.setItem(storageKey, JSON.stringify({ periodFrom, periodTo, purchaseUsage, purchaseInvoice }));
   }, [storageKey, periodFrom, periodTo, purchaseUsage, purchaseInvoice]);
@@ -6531,7 +6567,11 @@ function SurchargeWorkspace({
       return calculateHotelAllocation(hotelBuilding, 'electric', billingMonth, draft, group, meters, hotelSpecialResults);
     } catch { return null; }
   })();
-  const purchaseInvoiceValue = purchaseInvoice.trim() === "" ? null : Number(purchaseInvoice);
+  const displayedPeriodFrom = purchaseSource.input_method === 'detail' && activeDetail ? activeDetail.purchase_period_start : periodFrom;
+  const displayedPeriodTo = purchaseSource.input_method === 'detail' && activeDetail ? activeDetail.purchase_period_end : periodTo;
+  const displayedPurchaseUsage = purchaseSource.input_method === 'detail' && activeDetail ? String(activeDetail.purchase_usage) : purchaseUsage;
+  const displayedPurchaseInvoice = purchaseSource.input_method === 'detail' && activeDetail ? String(activeDetail.purchase_amount_inclusive) : purchaseInvoice;
+  const purchaseInvoiceValue = displayedPurchaseInvoice.trim() === "" ? null : Number(displayedPurchaseInvoice);
   const hotelAmountIncludingTax = hotelAllocation ? Math.round(hotelAllocation.hotelAmount) : 0;
   const recoveryShortfall = purchaseInvoiceValue == null || !Number.isFinite(purchaseInvoiceValue) || (hotelBuilding && !hotelAllocation)
     ? null
@@ -6576,7 +6616,8 @@ function SurchargeWorkspace({
     }));
   }, [periodFrom, periodTo, purchaseInvoice, purchaseUsage, storageKey, effectiveTenantUnitPriceExcludingTax]);
   useEffect(() => {
-    if (!evidenceLoaded || (purchaseUsage.trim() === "" && purchaseInvoice.trim() === "") || (hotelBuilding && !hotelAllocation)) return;
+    if (!evidenceLoaded || (purchaseUsage.trim() === "" && purchaseInvoice.trim() === "") || (hotelBuilding && !hotelAllocation)
+      || (purchaseSource.input_method === 'detail' && !activeDetail)) return;
     const timer = window.setTimeout(() => {
       void saveSurchargeEvidence(supabase!, {
         assetId,
@@ -6594,7 +6635,7 @@ function SurchargeWorkspace({
       }).catch((reason) => console.error(reason));
     }, 500);
     return () => window.clearTimeout(timer);
-  }, [assetId, billingMonth, evidenceLoaded, periodFrom, periodTo, purchaseInvoice, purchaseUsage, surcharge.asset_meter_surcharge_id, effectiveTenantUnitPriceExcludingTax, adjustedUnitPriceValue, carryShortfallForward, adjustmentShortfallExclusive, carriedShortfallExclusive, hotelBuilding, hotelAllocation?.hotelAmount, hotelAllocation?.hotelUsage]);
+  }, [assetId, billingMonth, evidenceLoaded, periodFrom, periodTo, purchaseInvoice, purchaseUsage, purchaseSource, activeDetail, surcharge.asset_meter_surcharge_id, effectiveTenantUnitPriceExcludingTax, adjustedUnitPriceValue, carryShortfallForward, adjustmentShortfallExclusive, carriedShortfallExclusive, hotelBuilding, hotelAllocation?.hotelAmount, hotelAllocation?.hotelUsage]);
   const regularUsageFor = (row: (typeof tenantRows)[number]) => calculationScope === "tenant"
     ? confirmedSurchargeFor(row, "regular").usage
     : row.usage - (row.tenantContracts[0]?.contract?.tenant_id
@@ -6726,13 +6767,14 @@ function SurchargeWorkspace({
         <label>
           対象期間
           <div className="period-fields">
-            <input type="date" value={periodFrom} onChange={(event) => setPeriodFrom(event.target.value)} onKeyDown={moveToNextEvidenceInput} />
+            <input type="date" value={displayedPeriodFrom} disabled={purchaseSource.input_method === 'detail'} onChange={(event) => setPeriodFrom(event.target.value)} onKeyDown={moveToNextEvidenceInput} />
             <span>～</span>
-            <input type="date" value={periodTo} onChange={(event) => setPeriodTo(event.target.value)} onKeyDown={moveToNextEvidenceInput} />
+            <input type="date" value={displayedPeriodTo} disabled={purchaseSource.input_method === 'detail'} onChange={(event) => setPeriodTo(event.target.value)} onKeyDown={moveToNextEvidenceInput} />
           </div>
         </label>
-        <label>使用量（{unit || "単位未設定"}）<input type="number" min="0" value={purchaseUsage} onChange={(event) => setPurchaseUsage(event.target.value)} onKeyDown={moveToNextEvidenceInput} placeholder="0" /></label>
-        <label>請求額（税込）<input type="number" min="0" value={purchaseInvoice} onChange={(event) => setPurchaseInvoice(event.target.value)} onKeyDown={moveToNextEvidenceInput} placeholder="0" /></label>
+        <label>使用量（{unit || "単位未設定"}）<input type="number" min="0" value={displayedPurchaseUsage} disabled={purchaseSource.input_method === 'detail'} onChange={(event) => setPurchaseUsage(event.target.value)} onKeyDown={moveToNextEvidenceInput} placeholder="0" /></label>
+        <label>請求額（税込）<input type="number" min="0" value={displayedPurchaseInvoice} disabled={purchaseSource.input_method === 'detail'} onChange={(event) => setPurchaseInvoice(event.target.value)} onKeyDown={moveToNextEvidenceInput} placeholder="0" /></label>
+        {purchaseSource.input_method === 'detail' && !activeDetail && <p role="alert">参照する明細がありません。手入力値を保持しています。設定を確認してください。</p>}
         <h3>＜回収＞</h3>
         <dl>
           <div><dt>使用量</dt><dd>{formatUsagePreservingFraction(recoveryUsage, aggregationDigits)} {unit}</dd></div>
@@ -6760,18 +6802,33 @@ function SurchargeWorkspace({
       {settingsOpen && <div className="rollover-modal-backdrop" role="presentation" onMouseDown={() => !scopeSaving && setSettingsOpen(false)}>
         <section className="rollover-modal surcharge-settings-modal" role="dialog" aria-modal="true" aria-labelledby="surcharge-settings-title" onMouseDown={(event) => event.stopPropagation()}>
           <header><div><span>増額分設定</span><h2 id="surcharge-settings-title">増額分単価の計算設定</h2></div><button type="button" className="rollover-modal-close" aria-label="閉じる" disabled={scopeSaving} onClick={() => setSettingsOpen(false)}>×</button></header>
-          <p>増額分単価の計算単位と、回収税込金額の算出方法を選択します。</p>
+          <p>仕入の入力方法と参照先、増額分単価の計算方法を設定します。</p>
           <div className="surcharge-settings-form">
+            <label>仕入の入力方法<select value={purchaseSourceDraft.input_method} onChange={(event) => setPurchaseSourceDraft({ ...purchaseSourceDraft, input_method: event.target.value as PurchaseSource['input_method'] })}><option value="manual">手入力</option><option value="detail">明細から参照</option></select></label>
+            {purchaseSourceDraft.input_method === 'detail' && <>
+              <label>電気契約<select value={purchaseSourceDraft.external_contract_id ?? ''} onChange={(event) => setPurchaseSourceDraft({ ...purchaseSourceDraft, external_contract_id: event.target.value || null })}><option value="">契約を選択</option>{electricContracts.map((contract) => <option key={contract.external_contract_id} value={contract.external_contract_id}>{contract.contract_name} / {contract.supplier}</option>)}</select></label>
+              <label>明細の処理月<select value={purchaseSourceDraft.processing_month_offset} onChange={(event) => setPurchaseSourceDraft({ ...purchaseSourceDraft, processing_month_offset: Number(event.target.value) as PurchaseSource['processing_month_offset'] })}><option value={-2}>前々月</option><option value={-1}>前月</option><option value={0}>当月</option></select></label>
+              <p>請求月 {billingMonth} → 処理月 {processingMonth(billingMonth, purchaseSourceDraft.processing_month_offset).slice(0, 7)}</p>
+              {previewError && <p role="alert">{previewError}</p>}
+              {!previewError && purchaseSourceDraft.external_contract_id && !previewDetail && <p>参照明細がありません。手入力値は保持されます。</p>}
+              {billingMonth === '2026-12' && <div className="surcharge-purchase-comparison"><strong>2026年12月分の差異確認</strong>{previewDetail && <table><thead><tr><th>項目</th><th>手入力</th><th>明細</th><th>結果</th></tr></thead><tbody>{([['対象期間', `${periodFrom} ～ ${periodTo}`, `${previewDetail.purchase_period_start} ～ ${previewDetail.purchase_period_end}`, periodFrom === previewDetail.purchase_period_start && periodTo === previewDetail.purchase_period_end], ['使用量', purchaseUsage, String(previewDetail.purchase_usage), purchaseUsage.trim() !== '' && Number(purchaseUsage) === Number(previewDetail.purchase_usage)], ['請求額（税込）', purchaseInvoice, String(previewDetail.purchase_amount_inclusive), purchaseInvoice.trim() !== '' && Number(purchaseInvoice) === Number(previewDetail.purchase_amount_inclusive)]] as const).map(([label, manual, detail, same]) => <tr key={label}><th>{label}</th><td>{manual || '未入力'}</td><td>{detail}</td><td>{same ? '一致' : '差異あり'}</td></tr>)}</tbody></table>}</div>}
+            </>}
             <label>計算単位<select value={calculationScope} onChange={(event) => setCalculationScope(event.target.value as "tenant" | "unit")}><option value="tenant">テナントごとに計算</option><option value="unit">区画ごとに計算</option></select></label>
             <label>回収税込金額<select value={recoveryInclusiveMode} onChange={(event) => setRecoveryInclusiveMode(event.target.value as "from_exclusive" | "use_calculated_inclusive")}><option value="from_exclusive">税抜合計から税込を算出</option><option value="use_calculated_inclusive">税込で計算した金額をそのまま使用</option></select></label>
           </div>
+          {settingsError && <p role="alert">{settingsError}</p>}
           <footer><button type="button" className="primary" disabled={scopeSaving} onClick={() => {
+            setSettingsError('');
+            if (purchaseSourceDraft.input_method === 'detail' && !purchaseSourceDraft.external_contract_id) { setSettingsError('電気契約を選択してください。'); return; }
             setScopeSaving(true);
-            void saveSurchargeCalculationSettings(supabase!, surcharge.asset_meter_surcharge_id, calculationScope, recoveryInclusiveMode)
+            void savePurchaseSource(supabase!, surcharge.asset_meter_surcharge_id, purchaseSourceDraft)
+              .then(() => saveSurchargeCalculationSettings(supabase!, surcharge.asset_meter_surcharge_id, calculationScope, recoveryInclusiveMode))
               .then(() => {
+                setPurchaseSource(purchaseSourceDraft);
                 onSettingsSaved({ calculation_scope: calculationScope, recovery_inclusive_mode: recoveryInclusiveMode });
                 setSettingsOpen(false);
               })
+              .catch((reason) => setSettingsError(reason instanceof Error ? reason.message : String(reason)))
               .finally(() => setScopeSaving(false));
           }}>{scopeSaving ? "保存中…" : "設定を保存"}</button></footer>
         </section>
