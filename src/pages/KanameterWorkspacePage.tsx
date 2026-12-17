@@ -1,4 +1,6 @@
 import { Component, Fragment, useEffect, useLayoutEffect, useRef, useState, type ErrorInfo, type KeyboardEvent, type PointerEvent, type ReactNode, type ThHTMLAttributes } from "react";
+import { allocationShareForTarget } from "../lib/allocationShare";
+import { placeAllocationSourcesAfterParent } from "../lib/allocationMeterOrder";
 import {
   assignMeterUnit,
   assignMeterUnits,
@@ -39,6 +41,7 @@ import {
   saveMeterAllocationRounding,
   saveMeterName,
   saveMeterTag,
+  saveMeterTagBillingLineItemUse,
   saveMeterReading,
   saveExchangeReadings,
   setTenantAdvanceBilling,
@@ -83,6 +86,8 @@ import { contractsForBillingPeriod } from "../lib/billingPeriodContracts";
 import { contractOccupancyDates, contractOccupiesUnitAt, turnoverOwnerForDate } from "../lib/turnoverContract";
 import { confirmedTenantGroups, settlementBillingGroupKey, settlementConfirmedGroupKey, surchargeConfirmedForGroup, surchargeConfirmedTotalUsageForGroup, surchargeConfirmedUsageForGroups } from '../lib/settlementBilling';
 import { groupUsageByRoundingPolicy, roundAllocationResult, roundToDigits } from '../lib/usageAggregation';
+import { roundUtilityAmount } from '../lib/utilityAmount';
+import { confirmedLineGroupKey } from '../lib/confirmedLineGrouping';
 import type { UnitPriceAdjustment } from "../lib/unitPriceAdjustment";
 import type {
   Asset,
@@ -215,7 +220,7 @@ function calculateUsageCharge(
     const exclusiveUnitPrice = taxMode === "inclusive" ? exclusiveUnitPriceFromInclusive(price) : price;
     return {
       amount: roundUtilityAmount(usage * exclusiveUnitPrice),
-      inclusiveAmount: taxMode === "inclusive" ? Math.ceil(usage * price) : null,
+      inclusiveAmount: taxMode === "inclusive" ? roundUtilityAmount(usage * price) : null,
       taxMode,
     };
   });
@@ -283,7 +288,7 @@ function buildConfirmedMeterAmounts({
     start: `${billingMonth}-01`,
     end: new Date(Date.UTC(Number(billingMonth.slice(0, 4)), Number(billingMonth.slice(5, 7)), 0)).toISOString().slice(0, 10),
   };
-  const eligibleContracts = contracts.filter((row) => isUtilityChargeContract(row, monthlyFixedCharges));
+  const eligibleContracts = contracts.filter((row) => isUtilityChargeContract(row, monthlyFixedCharges, meters));
   const settlementTenants = new Set(eligibleContracts.filter((contract) => contract.settlement_lease_contract_unit_id)
     .map((contract) => contract.contract?.tenant_id).filter((id): id is string => Boolean(id))
     .filter((id) => new Set(eligibleContracts.filter((contract) => contract.contract?.tenant_id === id).map(billingGroupKey)).size > 1));
@@ -423,11 +428,21 @@ function buildConfirmedMeterAmounts({
             const periodEntry = meter.periodEntries?.find((entry) => entry.service_month.slice(0, 7) === serviceMonth);
             return { ...meter, entry: periodEntry ? { usage_amount: periodEntry.usage_amount, previous_reading: periodEntry.previous_reading, current_reading: periodEntry.current_reading } : null };
           });
+          for (const parent of calculationMeters.filter((meter) => meter.subItem.asset_meter_sub_item_id === item.asset_meter_sub_item_id && isAllocationDisplayParent(meter))) {
+            const taggedTargets = new Set(parent.assignments.filter((assignment) => assignment.use_tag_billing_line_item).map((assignment) => assignment.unit_id));
+            for (const unitId of taggedTargets) {
+              const targetTags = parent.assignments.filter((assignment) => assignment.unit_id === unitId)
+                .map((assignment) => calculationMeters.find((meter) => meter.asset_meter_id === assignment.allocation_source_meter_id)?.tag ?? parent.tag);
+              if (targetTags.some((tag) => !tag?.asset_billing_line_item_id) || new Set(targetTags.map((tag) => tag?.asset_meter_tag_id)).size !== 1) {
+                throw new Error(`${parent.meter_label ?? parent.meter_code}: 同じ按分先でタグ明細を採用する按分用メーターには、請求明細項目を設定した同じタグを指定してください。`);
+              }
+            }
+          }
           const chargeRows = calculationMeters.flatMap((meter) => {
             if (meter.subItem.asset_meter_sub_item_id !== item.asset_meter_sub_item_id) return [];
             if (meter.is_allocation_source || isCombinedAllocationSource(meter, calculationMeters)) return [];
             const totalUsage = unroundedMeterUsage(meter, calculationMeters, storedMeterUsage);
-            return meter.assignments.flatMap((assignment) => {
+          return meter.assignments.filter((assignment, index, assignments) => assignments.findIndex((candidate) => candidate.unit_id === assignment.unit_id) === index).flatMap((assignment) => {
               const meterPeriod = effectiveMeterPeriod(meter, itemPeriod);
               const turnoverDates = new Set(turnoverDatesForMeter(meter, eligibleContracts, itemPeriod));
               const hasTurnoverBreak = (meter.turnoverBreaks ?? []).some((row) => turnoverDates.has(row.date));
@@ -438,6 +453,13 @@ function buildConfirmedMeterAmounts({
                   : (meter.previousAdvanceEnd && meterPeriod.start !== itemPeriod.start ? turnoverOwnerForDate(billableContracts, assignment.unit_id, meterPeriod.start) : contractByUnitId.get(assignment.unit_id));
               if (!contract) return [];
               const price = priceFor(contract, item);
+              const allocationTag = assignment.allocation_source_meter_id
+                ? calculationMeters.find((candidate) => candidate.asset_meter_id === assignment.allocation_source_meter_id)?.tag
+                : meter.tag;
+              const splitByTag = item.invoice_by_meter_tag || (isAllocationDisplayParent(meter)
+                ? assignment.use_tag_billing_line_item : meter.use_tag_billing_line_item);
+              const invoiceTag = isAllocationDisplayParent(meter) && assignment.use_tag_billing_line_item
+                ? allocationTag : meter.tag;
               const usage = isAllocationDisplayParent(meter)
                 ? allocatedMeterUsage(meter, assignment.unit_id, calculationMeters, totalUsage)
                 : totalUsage * meterAllocationShare(meter, assignment.unit_id, calculationMeters);
@@ -478,6 +500,14 @@ function buildConfirmedMeterAmounts({
                 meterId: `${meter.asset_meter_id}:${assignment.unit_id}`,
                 sourceMeterId: meter.asset_meter_id,
                 sourceMeterName: meter.meter_label || meter.meter_code,
+                invoiceTagId: invoiceTag?.asset_meter_tag_id ?? null,
+                invoiceTagName: invoiceTag?.tag_name ?? "タグなし",
+                splitByTag,
+                effectiveLineItemId: isAllocationDisplayParent(meter)
+                  ? assignment.use_tag_billing_line_item && allocationTag?.asset_billing_line_item_id
+                    ? allocationTag.asset_billing_line_item_id : item.asset_billing_line_item_id
+                  : meter.use_tag_billing_line_item && meter.tag?.asset_billing_line_item_id
+                    ? meter.tag.asset_billing_line_item_id : item.asset_billing_line_item_id,
                 unitId: assignment.unit_id,
                 usage: part.usage,
                 segmentLabel: part.segmentLabel,
@@ -493,11 +523,14 @@ function buildConfirmedMeterAmounts({
               }));
             });
           });
-          const meterGroups = splitMonthly
+          const ordinaryGroups = splitMonthly
             ? Array.from(new Set(chargeRows.map((row) => row.sourceMeterId))).map((meterId) => chargeRows.filter((row) => row.sourceMeterId === meterId))
             : chargeRows.some((row) => row.segmentLabel)
               ? [chargeRows.filter((row) => !row.segmentLabel), ...chargeRows.filter((row) => row.segmentLabel).map((row) => [row])]
               : [chargeRows];
+          const meterGroups = ordinaryGroups.flatMap((ordinaryGroup) =>
+            Array.from(new Set(ordinaryGroup.map(confirmedLineGroupKey)))
+              .map((key) => ordinaryGroup.filter((row) => confirmedLineGroupKey(row) === key)));
           meterGroups.filter((group) => group.length).forEach((group) => {
             const directRows = group.filter((row) => row.directAmount != null);
             const calculatedRows = group.filter((row) => row.directAmount == null);
@@ -522,9 +555,11 @@ function buildConfirmedMeterAmounts({
               category,
               source_kind: "subItem",
               source_id: item.asset_meter_sub_item_id,
+              invoice_tag_id: group[0].splitByTag ? group[0].invoiceTagId : null,
+              invoice_tag_name: group[0].splitByTag ? group[0].invoiceTagName : null,
               source_name: group[0].segmentLabel ? `${group[0].sourceMeterName} ${group[0].segmentLabel}` : serviceMonth == null ? item.sub_item_name : `${group[0].sourceMeterName}（${Number(serviceMonth.slice(5, 7))}月分）`,
-              asset_billing_line_item_id: item.asset_billing_line_item_id,
-              line_item_name: lineItemName(item.asset_billing_line_item_id),
+              asset_billing_line_item_id: group[0].effectiveLineItemId,
+              line_item_name: lineItemName(group[0].effectiveLineItemId),
               usage_amount: calculation.usage,
               usage_unit: categorySetting.usage_unit,
               unit_price: prices.length === 1 ? prices[0] : null,
@@ -670,6 +705,7 @@ function ensureBasicSubItems(categoriesToCheck: MeterCategorySetting[], current:
       tax_rounding_mode: "none",
       show_unit_price_on_invoice: false,
       show_usage_on_invoice: true,
+      invoice_by_meter_tag: false,
       is_monthly_fixed: false,
       calculation_mode: "meter",
       amount_calculation_scope: "tenant",
@@ -798,9 +834,7 @@ function meterAllocationShare(meter: MeterReadingRow, unitId: string, meters: Me
     return sum + (source ? Math.max(0, unroundedMeterUsage(source, meters, storedMeterUsage)) : 0);
     }, 0)
     : 0;
-  const total = meter.assignments.reduce((sum, row) => sum + weightFor(row), commonWeight);
-  const assignment = meter.assignments.find((row) => row.unit_id === unitId);
-  return assignment && total > 0 ? weightFor(assignment) / total : 0;
+  return allocationShareForTarget(meter.assignments, unitId, (row) => row.unit_id, weightFor, commonWeight);
 }
 
 function allocatedMeterUsage(meter: MeterReadingRow, unitId: string, meters: MeterReadingRow[], totalUsage: number) {
@@ -990,7 +1024,7 @@ export function KanameterWorkspacePage({
   const [nextSummarySurchargePrices, setNextSummarySurchargePrices] = useState<Record<string, number>>({});
   const [managedMeters, setManagedMeters] = useState<MeterReadingRow[]>([]);
   const [meterTags, setMeterTags] = useState<MeterTag[]>([]);
-  const [meterTagFilter, setMeterTagFilter] = useState("");
+  const [meterTagFilters, setMeterTagFilters] = useState<string[]>([]);
   const [meterViewMode, setMeterViewMode] = useState<'reference' | 'input'>('reference');
   const [usageOnly, setUsageOnly] = useState(false);
   const [units, setUnits] = useState<MeterUnitOption[]>([]);
@@ -1049,7 +1083,7 @@ export function KanameterWorkspacePage({
   }, [workspaceStateKey, assetId, billingMonth, mainTab, selectedItemId]);
 
   useEffect(() => {
-    setMeterTagFilter("");
+    setMeterTagFilters([]);
   }, [assetId]);
 
   useEffect(() => {
@@ -1682,6 +1716,7 @@ export function KanameterWorkspacePage({
   const selectedSubItem = categoryTabItems.find(
     (item) => item.asset_meter_sub_item_id === selectedItemId,
   );
+  useEffect(() => setMeterTagFilters([]), [selectedSubItem?.asset_meter_sub_item_id]);
   const hasVariablePriceContract = Boolean(selectedSubItem && contracts.some((contract) => usesVariablePrice(contract, selectedSubItem)));
   const selectedSurcharge = categorySurcharges.find(
     (item) => item.asset_meter_surcharge_id === selectedItemId,
@@ -2121,11 +2156,16 @@ export function KanameterWorkspacePage({
         (meter) => {
           const unitIds = meter.assignments.map((assignment) => assignment.unit_id);
           return meter.subItem.asset_meter_sub_item_id === selectedSubItem.asset_meter_sub_item_id &&
-            (!meterTagFilter || (meterTagFilter === "__untagged__" ? !meter.tag : meter.tag?.asset_meter_tag_id === meterTagFilter)) &&
+            (!meterTagFilters.length || meterTagFilters.includes(meter.tag?.asset_meter_tag_id ?? "__untagged__") || meterViewMode === "reference" && (isAllocationDisplayParent(meter) || meter.is_allocation_source || isCombinedAllocationSource(meter, displayMeterRows))) &&
             (Boolean(meter.specialCalculation) || meter.is_rate_source || meter.is_allocation_source || unitIds.some((unitId) => !occupiedUnitIds.has(unitId) || displayedCategoryUnitIds.has(unitId)));
         },
       )
     : [];
+  const hasUntaggedSelectedMeters = Boolean(selectedSubItem && displayMeterRows.some((meter) =>
+    meter.subItem.asset_meter_sub_item_id === selectedSubItem.asset_meter_sub_item_id && !meter.tag));
+  useEffect(() => {
+    if (!hasUntaggedSelectedMeters) setMeterTagFilters((current) => current.filter((tagId) => tagId !== "__untagged__"));
+  }, [hasUntaggedSelectedMeters]);
   const rolloverCandidates = displayedReadingMeters.flatMap((meter) => {
     const raw = values[meter.asset_meter_id];
     const current = Number(raw);
@@ -2555,14 +2595,11 @@ export function KanameterWorkspacePage({
                       <button type="button" className={meterViewMode === 'input' ? 'active' : ''} aria-pressed={meterViewMode === 'input'} onClick={() => setMeterViewMode('input')}>入力用</button>
                       <button type="button" className={meterViewMode === 'reference' ? 'active' : ''} aria-pressed={meterViewMode === 'reference'} onClick={() => setMeterViewMode('reference')}>参照用</button>
                     </div>
-                    <label className="inspection-tag-filter">
-                      <span>タグ</span>
-                      <select value={meterTagFilter} onChange={(event) => setMeterTagFilter(event.target.value)}>
-                        <option value="">すべて</option>
-                        <option value="__untagged__">—</option>
-                        {meterTags.map((tag) => <option key={tag.asset_meter_tag_id} value={tag.asset_meter_tag_id}>{tag.tag_name}</option>)}
-                      </select>
-                    </label>
+                    <div className="inspection-tag-filter"><span>タグ</span><details className="inspection-tag-menu"><summary>{meterTagFilters.length ? `${meterTagFilters.length}件選択` : "すべて"}</summary><div className="inspection-tag-options">
+                      <label><input type="checkbox" checked={!meterTagFilters.length} onChange={() => setMeterTagFilters([])} />すべて</label>
+                      {hasUntaggedSelectedMeters && <label><input type="checkbox" checked={meterTagFilters.includes("__untagged__")} onChange={(event) => setMeterTagFilters((current) => event.target.checked ? [...current, "__untagged__"] : current.filter((id) => id !== "__untagged__"))} />—</label>}
+                      {meterTags.filter((tag) => tag.asset_meter_sub_item_id === selectedSubItem.asset_meter_sub_item_id).map((tag) => <label key={tag.asset_meter_tag_id}><input type="checkbox" checked={meterTagFilters.includes(tag.asset_meter_tag_id)} onChange={(event) => setMeterTagFilters((current) => event.target.checked ? [...current, tag.asset_meter_tag_id] : current.filter((id) => id !== tag.asset_meter_tag_id))} />{tag.tag_name}</label>)}
+                    </div></details></div>
                     {selectedSubItem.amount_calculation_scope === "unit" && <label className="checkbox-label usage-only-toggle"><input type="checkbox" checked={usageOnly} onChange={(event) => setUsageOnly(event.target.checked)} />使用量だけを表示</label>}
                   </div>
                 )}
@@ -2598,6 +2635,7 @@ export function KanameterWorkspacePage({
               <SettingsView
                 assetId={assetId}
                 subItems={[selectedSubItem]}
+                billingLineItems={billingLineItems}
                 meters={managedMeters.filter((meter) => meter.subItem.asset_meter_sub_item_id === meterSettingsItemId)}
                 tags={meterTags}
                 units={units}
@@ -2706,6 +2744,7 @@ export function KanameterWorkspacePage({
                     variablePriceForUnpricedOnly={selectedSubItem.variable_price_for_unpriced_only ?? false}
                     taxMode={selectedTableTaxMode}
                     amountCalculationScope={selectedSubItem.amount_calculation_scope}
+                    invoiceByMeterTag={selectedSubItem.invoice_by_meter_tag}
                     taxRoundingMode={selectedSubItem.tax_rounding_mode}
                     columnStorageUserId={profile.user_id}
                     confirmed={status === "confirmed"}
@@ -2716,6 +2755,8 @@ export function KanameterWorkspacePage({
                 ) : selectedSubItem ? (<>
                   <CustomItemTable
                     viewMode={meterViewMode}
+                    tagFilter={meterTagFilters.length > 0}
+                    selectedTagIds={meterTagFilters}
                     billingMonth={billingMonth}
                     meters={displayedReadingMeters}
                     contracts={readingSubItemContracts}
@@ -2732,6 +2773,7 @@ export function KanameterWorkspacePage({
                     variablePriceForUnpricedOnly={selectedSubItem.variable_price_for_unpriced_only ?? false}
                     taxMode={selectedTableTaxMode}
                     amountCalculationScope={selectedSubItem.amount_calculation_scope}
+                    invoiceByMeterTag={selectedSubItem.invoice_by_meter_tag}
                     taxRoundingMode={selectedSubItem.tax_rounding_mode}
                     values={displayValues}
                     exchangeReadingDrafts={exchangeReadingDrafts}
@@ -3400,7 +3442,7 @@ function SummaryView({
   }).filter((group) => group.enabled);
   const summaryCategories = categoryColumns.map((group) => group.category);
   const eligibleContracts = contracts.filter((row) =>
-    isUtilityChargeContract(row, monthlyFixedCharges)
+    isUtilityChargeContract(row, monthlyFixedCharges, meters)
     && isContractAnyCategoryBillable(row, summaryCategories),
   );
   // 小分類画面・集計・増額分・請求連携が参照する共通の確定明細。
@@ -3464,10 +3506,13 @@ function SummaryView({
             <tr>
               <ColumnHeader rowSpan={3} textAlign="tenant" columnGroup="summary-tenant">テナント名</ColumnHeader>
               <ColumnHeader rowSpan={3} columnGroup="summary-unit">階</ColumnHeader>
-              {categoryColumns.flatMap((group) => [
-                <th className={`summary-category utility-${group.category}`} colSpan={(group.basic ? 1 : 0) + group.custom.reduce((sum, item) => sum + (item.is_monthly_fixed ? 1 : 2), 0) + (group.showTotal ? 2 : 0)} key={group.category}>{labels[group.category]}</th>,
-                ...(group.surcharge ? [<ColumnHeader rowSpan={3} textAlign="amount" columnGroup="summary-amount" className="summary-surcharge" key={`${group.category}-surcharge-top`}>電気代<br />増額分</ColumnHeader>] : []),
-              ])}
+              {categoryColumns.flatMap((group) => {
+                const mainColumns = (group.basic ? 1 : 0) + group.custom.reduce((sum, item) => sum + (item.is_monthly_fixed ? 1 : 2), 0) + (group.showTotal ? 2 : 0);
+                return [
+                  ...(mainColumns ? [<th className={`summary-category utility-${group.category}`} colSpan={mainColumns} key={group.category}>{labels[group.category]}</th>] : []),
+                  ...(group.surcharge ? [<ColumnHeader rowSpan={3} textAlign="amount" columnGroup="summary-amount" className="summary-surcharge" key={`${group.category}-surcharge-top`}>電気代<br />増額分</ColumnHeader>] : []),
+                ];
+              })}
               <ColumnHeader rowSpan={3} textAlign="amount" columnGroup="summary-amount">合計請求額</ColumnHeader>
             </tr>
             <tr>{categoryColumns.flatMap((group) => [
@@ -3536,8 +3581,9 @@ function SettingsView({
   specialCalculationControls,
   assetId,
   subItems,
+  billingLineItems,
   meters,
-  tags,
+  tags: allTags,
   units,
   contracts,
   billingMonth,
@@ -3550,6 +3596,7 @@ function SettingsView({
   specialCalculationControls?: ReactNode;
   assetId: string;
   subItems: MeterSubItem[];
+  billingLineItems: BillingLineItem[];
   meters: MeterReadingRow[];
   tags: MeterTag[];
   units: MeterUnitOption[];
@@ -3567,6 +3614,7 @@ function SettingsView({
   const [newMeterTagId, setNewMeterTagId] = useState("");
   const [saving, setSaving] = useState(false);
   const activeSubItem = subItems.find((item) => item.asset_meter_sub_item_id === subItemId) ?? subItems[0];
+  const tags = allTags.filter((tag) => tag.asset_meter_sub_item_id === activeSubItem?.asset_meter_sub_item_id);
   const [inputMode, setInputMode] = useState<"usage" | "reading" | "mixed">(activeSubItem?.input_mode ?? "usage");
   const [readingDecimalDigits, setReadingDecimalDigits] = useState(
     activeSubItem ? getReadingDecimalDigits(activeSubItem.asset_meter_sub_item_id, activeSubItem.input_decimal_digits) : 1,
@@ -3585,7 +3633,7 @@ function SettingsView({
   const [exchangeDraft, setExchangeDraft] = useState({ name: "", date: "" });
   const [tagMeterId, setTagMeterId] = useState<string | null>(null);
   const [editingTagId, setEditingTagId] = useState<string | null>(null);
-  const [tagDraft, setTagDraft] = useState({ name: "", color: "#8eaadb" });
+  const [tagDraft, setTagDraft] = useState({ name: "", color: "#8eaadb", lineItemId: "" });
   const allowsRateSource = activeSubItem?.price_mode === "master_meter" || Boolean(activeSubItem && contracts.some((contract) => meterTermFor(contract, activeSubItem)?.price_mode === "master_meter"));
   const [adjustmentMeterId, setAdjustmentMeterId] = useState<string | null>(null);
   const [childMeterId, setChildMeterId] = useState<string | null>(null);
@@ -3601,10 +3649,12 @@ function SettingsView({
   const [allocationMeterId, setAllocationMeterId] = useState<string | null>(null);
   const [allocationMethod, setAllocationMethod] = useState<"area" | "ratio" | "meter_usage">("area");
   const [allocationWeights, setAllocationWeights] = useState<Record<string, string>>({});
+  const [allocationTagBillingByUnit, setAllocationTagBillingByUnit] = useState<Record<string, boolean>>({});
   const [allocationRoundingDigits, setAllocationRoundingDigits] = useState(activeSubItem?.aggregation_decimal_digits ?? 1);
   const [allocationRoundingMode, setAllocationRoundingMode] = useState<"floor" | "round" | "ceil">(activeSubItem?.usage_rounding_mode ?? "round");
   const emptyAllocationSourceRow = () => ({ key: crypto.randomUUID(), sourceMeterId: "", name: "", tagId: "", unitId: "" });
   const [allocationSourceRows, setAllocationSourceRows] = useState<Array<{ key: string; sourceMeterId: string; name: string; tagId: string; unitId: string }>>([]);
+  const [draggingAllocationSourceKey, setDraggingAllocationSourceKey] = useState<string | null>(null);
   const [removedAllocationSourceMeterIds, setRemovedAllocationSourceMeterIds] = useState<string[]>([]);
   const [combinedAllocationOpen, setCombinedAllocationOpen] = useState(false);
   const [combinedAllocationMeterId, setCombinedAllocationMeterId] = useState<string | null>(null);
@@ -3668,7 +3718,6 @@ function SettingsView({
   const [draggingMeterId, setDraggingMeterId] = useState<string | null>(null);
   useEffect(() => {
     setOrderedMeters(meters);
-    setMeterNameDrafts(Object.fromEntries(meters.map((meter) => [meter.asset_meter_id, meter.meter_code])));
   }, [meters]);
   useEffect(() => {
     if (!activeSubItem) return;
@@ -3693,6 +3742,7 @@ function SettingsView({
       setAllocationMeterId("__new_meter__");
       setAllocationMethod("area");
       setAllocationWeights({});
+      setAllocationTagBillingByUnit({});
       setAllocationRoundingDigits(activeSubItem?.aggregation_decimal_digits ?? 1);
       setAllocationRoundingMode(activeSubItem?.usage_rounding_mode ?? "round");
       setAllocationSourceRows([emptyAllocationSourceRow(), emptyAllocationSourceRow()]);
@@ -3770,6 +3820,7 @@ function SettingsView({
       const method = currentAssignments[0]?.allocation_method;
       setAllocationMethod(method === "ratio" || method === "meter_usage" ? method : "area");
       setAllocationWeights(Object.fromEntries(currentAssignments.map((row) => [row.unit_id, String(row.allocation_weight ?? 1)])));
+      setAllocationTagBillingByUnit(Object.fromEntries(currentAssignments.map((row) => [row.unit_id, Boolean(row.use_tag_billing_line_item)])));
       setAllocationRoundingDigits(meter?.allocation_rounding_digits ?? meter?.subItem.aggregation_decimal_digits ?? 1);
       setAllocationRoundingMode(meter?.allocation_rounding_mode ?? meter?.subItem.usage_rounding_mode ?? "round");
       setRemovedAllocationSourceMeterIds([]);
@@ -3795,8 +3846,8 @@ function SettingsView({
       onError((reason as Error).message);
     }
   };
-  const renameMeter = async (meter: MeterReadingRow) => {
-    const nextName = (meterNameDrafts[meter.asset_meter_id] ?? "").trim();
+  const renameMeter = async (meter: MeterReadingRow, draftName: string) => {
+    const nextName = draftName.trim();
     if (!nextName) {
       setMeterNameDrafts((current) => ({ ...current, [meter.asset_meter_id]: meter.meter_code }));
       onError("メーター名を入力してください。");
@@ -3807,6 +3858,7 @@ function SettingsView({
     onError("");
     try {
       await saveMeterName(supabase!, meter.asset_meter_id, nextName);
+      setMeterNameDrafts((current) => ({ ...current, [meter.asset_meter_id]: nextName }));
       setOrderedMeters((current) => current.map((row) => row.asset_meter_id === meter.asset_meter_id
         ? { ...row, meter_code: nextName }
         : row));
@@ -3822,7 +3874,7 @@ function SettingsView({
   const changeTag = async (meter: MeterReadingRow, value: string) => {
     if (value === "__new__") {
       setTagMeterId(meter.asset_meter_id);
-      setTagDraft({ name: "", color: "#8eaadb" });
+      setTagDraft({ name: "", color: "#8eaadb", lineItemId: "" });
       return;
     }
     setSaving(true);
@@ -3837,10 +3889,24 @@ function SettingsView({
       setSaving(false);
     }
   };
+  const changeTagBillingLineItemUse = async (meter: MeterReadingRow, enabled: boolean) => {
+    if (enabled && (!meter.tag || !meter.tag.asset_billing_line_item_id)) {
+      onError("先にタグの請求明細項目を設定してください。");
+      return;
+    }
+    setSaving(true);
+    onError("");
+    try {
+      await saveMeterTagBillingLineItemUse(supabase!, meter.asset_meter_id, enabled);
+      await onChanged();
+      onNotice(enabled ? "タグの請求明細項目を採用しました。" : "小分類の請求明細項目に戻しました。");
+    } catch (reason) { onError((reason as Error).message); }
+    finally { setSaving(false); }
+  };
   const changeNewMeterTag = (value: string) => {
     if (value === "__new__") {
       setTagMeterId("__new_meter__");
-      setTagDraft({ name: "", color: "#8eaadb" });
+      setTagDraft({ name: "", color: "#8eaadb", lineItemId: "" });
       return;
     }
     setNewMeterTagId(value);
@@ -3849,7 +3915,7 @@ function SettingsView({
     const tag = tags.find((candidate) => candidate.asset_meter_tag_id === tagId);
     if (!tag) return;
     setEditingTagId(tagId);
-    setTagDraft({ name: tag.tag_name, color: tag.color });
+    setTagDraft({ name: tag.tag_name, color: tag.color, lineItemId: tag.asset_billing_line_item_id ?? "" });
   };
   const closeTagModal = () => {
     if (saving) return;
@@ -3865,8 +3931,8 @@ function SettingsView({
     onError("");
     try {
       const tag = editingTagId
-        ? await updateMeterTag(supabase!, editingTagId, tagDraft.name, tagDraft.color)
-        : await createMeterTag(supabase!, assetId, tagDraft.name, tagDraft.color);
+        ? await updateMeterTag(supabase!, editingTagId, tagDraft.name, tagDraft.color, tagDraft.lineItemId || null)
+        : await createMeterTag(supabase!, assetId, activeSubItem!.asset_meter_sub_item_id, tagDraft.name, tagDraft.color, tagDraft.lineItemId || null);
       if (!editingTagId) {
         if (tagMeterId === "__new_meter__") setNewMeterTagId(tag.asset_meter_tag_id);
         else if (tagMeterId) await saveMeterTag(supabase!, tagMeterId, tag.asset_meter_tag_id);
@@ -4055,17 +4121,32 @@ function SettingsView({
       onError("同じ按分用メーター名を複数の区画には指定できません。");
       return;
     }
-    if (allocationMethod === "meter_usage" && new Set(sourceRows.map((row) => row.unitId)).size !== sourceRows.length) {
-      onError("同じ紐づけ先を複数の按分用メーターには指定できません。");
+    if (allocationMethod === "meter_usage" && new Set(sourceRows.map((row) => row.unitId)).size < 2) {
+      onError("按分先を2区画以上選択してください。");
+      return;
+    }
+    if (allocationMethod === "meter_usage" && [...new Set(sourceRows.map((row) => row.unitId))].some((targetId) => {
+      if (!allocationTagBillingByUnit[targetId]) return false;
+      const tagIds = sourceRows.filter((row) => row.unitId === targetId).map((row) => row.tagId);
+      return tagIds.some((tagId) => !tags.find((tag) => tag.asset_meter_tag_id === tagId)?.asset_billing_line_item_id)
+        || new Set(tagIds).size !== 1;
+    })) {
+      onError("タグの明細を採用する按分先では、紐づくすべての按分用メーターに同じタグと請求明細項目を設定してください。");
+      return;
+    }
+    if (allocationMethod !== "meter_usage" && selected.some((unit) => allocationTagBillingByUnit[unit.unit_id]) &&
+      !tags.find((tag) => tag.asset_meter_tag_id === (allocationMeterId === "__new_meter__" ? newMeterTagId : orderedMeters.find((meter) => meter.asset_meter_id === allocationMeterId)?.tag?.asset_meter_tag_id))?.asset_billing_line_item_id) {
+      onError("タグの明細を採用するには、先にタグ編集で請求明細項目を設定してください。");
       return;
     }
     const allocations = allocationMethod === "meter_usage"
-      ? sourceRows.map((row) => ({ unitId: row.unitId, weight: 1, sourceMeterId: row.sourceMeterId || null, sourceMeterName: row.name, sourceMeterLabel: row.name, sourceMeterTagId: row.unitId === "__common__" ? null : row.tagId || null }))
+      ? sourceRows.map((row) => ({ unitId: row.unitId, weight: 1, sourceMeterId: row.sourceMeterId || null, sourceMeterName: row.name, sourceMeterLabel: row.name, sourceMeterTagId: row.unitId === "__common__" ? null : row.tagId || null, useTagBillingLineItem: Boolean(allocationTagBillingByUnit[row.unitId]) }))
       : selected.map((unit) => ({
           unitId: unit.unit_id,
           weight: allocationMethod === "area" ? Number(unit.rentable_area_sqm) : Number(allocationWeights[unit.unit_id]),
           sourceMeterId: null,
           sourceMeterName: null,
+          useTagBillingLineItem: Boolean(allocationTagBillingByUnit[unit.unit_id]),
         }));
     setSaving(true);
     onError("");
@@ -4079,32 +4160,30 @@ function SettingsView({
       await saveMeterAllocationRounding(supabase!, targetMeterId, allocationRoundingDigits, allocationRoundingMode);
       await Promise.all(removedAllocationSourceMeterIds.map((sourceMeterId) => deleteMeter(supabase!, sourceMeterId)));
       setRemovedAllocationSourceMeterIds([]);
-      if (allocationMeterId !== "__new_meter__" && allocationMethod === "meter_usage") {
+      if (allocationMethod === "meter_usage") {
         const linkedSourceIds = await loadAllocationSourceMeterIds(supabase!, targetMeterId);
-        const sourceOrder = [
-          ...sourceRows.map((row) => row.sourceMeterId).filter((sourceMeterId) => linkedSourceIds.includes(sourceMeterId)),
-          ...linkedSourceIds.filter((sourceMeterId) => !sourceRows.some((row) => row.sourceMeterId === sourceMeterId)),
-        ];
+        const { data: linkedSources, error: linkedSourcesError } = await supabase!.from("asset_meter")
+          .select("asset_meter_id,meter_code,meter_label")
+          .in("asset_meter_id", linkedSourceIds);
+        if (linkedSourcesError) throw linkedSourcesError;
+        const sourceOrder = sourceRows.map((row) => {
+          const source = linkedSources?.find((candidate) => candidate.asset_meter_id === row.sourceMeterId)
+            ?? linkedSources?.find((candidate) => candidate.meter_label === row.name || candidate.meter_code === row.name);
+          if (!source) throw new Error(`按分用メーター「${row.name}」の保存結果を確認できませんでした。`);
+          return source.asset_meter_id;
+        });
         const meterIds = orderedMeters
-          .filter((meter) => meter.subItem.asset_meter_sub_item_id === subItemId)
+          .filter((meter) => meter.subItem.asset_meter_sub_item_id === subItemId && !removedAllocationSourceMeterIds.includes(meter.asset_meter_id))
           .map((meter) => meter.asset_meter_id);
-        const sourcePositions = meterIds
-          .map((meterId, index) => sourceOrder.includes(meterId) ? index : -1)
-          .filter((index) => index >= 0);
-        if (sourcePositions.length > 1) {
-          const reorderedMeterIds = [...meterIds];
-          sourcePositions.forEach((position, index) => { reorderedMeterIds[position] = sourceOrder[index]; });
-          await reorderMeters(supabase!, assetId, subItemId, reorderedMeterIds);
-        }
-      }
-      if (allocationMeterId === "__new_meter__") {
-        const sourceMeterIds = allocationMethod === "meter_usage"
-          ? await loadAllocationSourceMeterIds(supabase!, targetMeterId)
-          : [];
+        await reorderMeters(supabase!, assetId, subItemId,
+          placeAllocationSourcesAfterParent(meterIds, targetMeterId, sourceOrder));
+      } else if (allocationMeterId === "__new_meter__") {
         const existingMeterIds = orderedMeters
           .filter((meter) => meter.subItem.asset_meter_sub_item_id === subItemId)
           .map((meter) => meter.asset_meter_id);
-        await reorderMeters(supabase!, assetId, subItemId, [...existingMeterIds, targetMeterId, ...sourceMeterIds]);
+        await reorderMeters(supabase!, assetId, subItemId, [...existingMeterIds, targetMeterId]);
+      }
+      if (allocationMeterId === "__new_meter__") {
         setMeterCode("");
         setNewMeterTagId("");
       }
@@ -4414,8 +4493,8 @@ function SettingsView({
         <button type="button" className="primary compact meter-display-save" disabled={saving} onClick={() => void saveDisplaySettings()}>{saving ? "保存中…" : "設定を保存"}</button>
       </div>
       <div className="table-wrap">
-        <ResizableTable className="workspace-data-table meter-settings-table" storageKey="meter-settings-common-v7" columnGroups={["drag", "tag", "meter", "unit", "input-method", "input-digits", "parent-meter", "adjustment", "fixed-value", "surcharge-exclusion", "action", "exchange-date"]}>
-          <thead><tr><ColumnHeader columnGroup="drag" /><ColumnHeader columnGroup="tag">タグ</ColumnHeader><ColumnHeader columnGroup="meter">メーター名</ColumnHeader><ColumnHeader columnGroup="unit">設置区画</ColumnHeader><ColumnHeader columnGroup="input-method">読取値入力</ColumnHeader><ColumnHeader columnGroup="input-digits">個別入力設定</ColumnHeader><ColumnHeader columnGroup="parent-meter">子メーター</ColumnHeader><ColumnHeader columnGroup="adjustment">補正設定</ColumnHeader><ColumnHeader columnGroup="fixed-value">固定値登録</ColumnHeader><ColumnHeader columnGroup="surcharge-exclusion">増額分設定</ColumnHeader><ColumnHeader columnGroup="action" /><ColumnHeader columnGroup="exchange-date" /></tr></thead>
+        <ResizableTable className="workspace-data-table meter-settings-table" storageKey="meter-settings-common-v8" columnGroups={["drag", "tag", "meter", "unit", "input-method", "input-digits", "parent-meter", "adjustment", "fixed-value", "surcharge-exclusion", "tag-line-item", "action", "exchange-date"]}>
+          <thead><tr><ColumnHeader columnGroup="drag" /><ColumnHeader columnGroup="tag">タグ</ColumnHeader><ColumnHeader columnGroup="meter">メーター名</ColumnHeader><ColumnHeader columnGroup="unit">設置区画</ColumnHeader><ColumnHeader columnGroup="input-method">読取値入力</ColumnHeader><ColumnHeader columnGroup="input-digits">個別入力設定</ColumnHeader><ColumnHeader columnGroup="parent-meter">子メーター</ColumnHeader><ColumnHeader columnGroup="adjustment">補正設定</ColumnHeader><ColumnHeader columnGroup="fixed-value">固定値登録</ColumnHeader><ColumnHeader columnGroup="surcharge-exclusion">増額分設定</ColumnHeader><ColumnHeader columnGroup="tag-line-item">タグの明細を採用</ColumnHeader><ColumnHeader columnGroup="action" /><ColumnHeader columnGroup="exchange-date" /></tr></thead>
           <tbody>
             {settingsVisibleMeters.map((meter) => {
               const latestExchange = meter.exchanges?.slice(-1)[0];
@@ -4430,7 +4509,7 @@ function SettingsView({
                 : undefined;
               return (<Fragment key={meter.asset_meter_id}>
                 {showExchangedMeters && meter.exchanges?.map((exchange, exchangeIndex) => <tr className="exchanged-meter-row" key={`${meter.asset_meter_id}:old:${exchange.date}`}>
-                  <td className="drag-cell">—</td><td>—</td>
+                  <td className="drag-cell">—</td><td>—</td><td>—</td>
                   <td><input aria-label={`${exchange.oldName}の旧メーター名`} value={exchange.oldName} disabled /></td>
                   <td><select aria-label={`${exchange.oldName}の旧設置区画`} value={assignment?.unit_id ?? ""} disabled><option value={assignment?.unit_id ?? ""}>{assignment?.unit?.unit_name || assignment?.unit?.unit_code || "未割当"}</option></select></td>
                   <td colSpan={6}>交換済み・編集不可</td>
@@ -4452,7 +4531,7 @@ function SettingsView({
                     >⠿</span>
                   </td>
                   <td>
-                    <select className="meter-tag-select" value={meter.tag?.asset_meter_tag_id ?? ""} style={meter.tag ? { backgroundColor: meter.tag.color, color: readableTextColor(meter.tag.color) } : undefined} disabled={saving || allocationSourceSetting} title={allocationSourceSetting ? "按分用メーターでは編集できません" : undefined} onChange={(event) => void changeTag(meter, event.target.value)}>
+                    <select className="meter-tag-select" value={meter.tag?.asset_meter_tag_id ?? ""} style={meter.tag ? { backgroundColor: meter.tag.color, color: readableTextColor(meter.tag.color) } : undefined} disabled={saving} onChange={(event) => void changeTag(meter, event.target.value)}>
                       <option value="">—</option>
                       {tags.map((tag) => <option key={tag.asset_meter_tag_id} value={tag.asset_meter_tag_id}>{tag.tag_name}</option>)}
                       <option value="__new__">＋ 新規タグを追加</option>
@@ -4482,7 +4561,7 @@ function SettingsView({
                         value={combinedAllocation ? meter.meter_label ?? meter.meter_code : meterNameDrafts[meter.asset_meter_id] ?? meter.meter_code}
                         disabled={saving || combinedAllocation}
                         onChange={(event) => setMeterNameDrafts((current) => ({ ...current, [meter.asset_meter_id]: event.target.value }))}
-                        onBlur={() => void renameMeter(meter)}
+                        onBlur={(event) => void renameMeter(meter, event.currentTarget.value)}
                         onKeyDown={(event) => {
                           if (event.key === "Enter") event.currentTarget.blur();
                           if (event.key === "Escape") {
@@ -4543,6 +4622,7 @@ function SettingsView({
                   <td><div className="meter-adjustment-control"><input type="checkbox" aria-label={`${meter.meter_code}の固定値登録`} checked={Boolean(meter.fixedValue)} disabled={saving || meter.is_allocation_source || Boolean(meter.specialCalculation)} onChange={(event) => event.target.checked ? openFixedValue(meter) : void disableFixedValue(meter)} />{meter.fixedValue && <button type="button" className="meter-adjustment-status" onClick={() => openFixedValue(meter)}>設定済み</button>}</div></td>
                   </>}
                   <td><div className="meter-adjustment-control"><input type="checkbox" aria-label={`${meter.meter_code}の増額分設定`} checked={Boolean(meter.surcharge_exclusion_mode)} disabled={saving || meter.subItem.category !== 'electric' || meter.is_rate_source || allocationSourceSetting} title={meter.subItem.category !== 'electric' ? '電気メーターで設定できます' : meter.is_rate_source || allocationSourceSetting ? '請求使用量のないメーターでは設定できません' : undefined} onChange={(event) => event.target.checked ? openSurchargeMode(meter) : void disableSurchargeMode(meter)} />{meter.surcharge_exclusion_mode && <button type="button" className="meter-adjustment-status" disabled={saving} onClick={() => openSurchargeMode(meter)}>{meter.surcharge_exclusion_mode === 'exclude_all' ? '計算・請求から除外' : '請求のみ除外'}</button>}</div></td>
+                  <td><input type="checkbox" aria-label={`${meter.meter_code}でタグの請求明細項目を採用`} checked={meter.use_tag_billing_line_item} disabled={saving || allocationSourceSetting || activeAssignments(meter).length > 1 || !meter.tag?.asset_billing_line_item_id} title={activeAssignments(meter).length > 1 ? "按分設定で按分先ごとに指定してください" : !meter.tag?.asset_billing_line_item_id ? "タグ編集で請求明細項目を設定してください" : undefined} onChange={(event) => void changeTagBillingLineItemUse(meter, event.target.checked)} /></td>
                   <td><div className="meter-row-actions">{!allocationSourceSetting && !meter.specialCalculation && <><button type="button" className="meter-exchange-button" disabled={saving} onClick={() => { setExchangeMeterId(meter.asset_meter_id); setExchangeDraft({ name: meter.meter_code, date: "" }); }}>メーター交換</button><button className="danger-text" onClick={() => void remove(meter)}>削除</button></>}</div></td>
                   <td className="exchange-date-label">{latestExchange && `${Number(latestExchange.date.slice(5, 7))}/${Number(latestExchange.date.slice(8, 10))}取付`}</td>
                 </tr>
@@ -4579,6 +4659,7 @@ function SettingsView({
           <div className="meter-tag-form">
             {editingTagId && <label>編集するタグ<select value={editingTagId} onChange={(event) => openTagEditor(event.target.value)}>{tags.map((tag) => <option key={tag.asset_meter_tag_id} value={tag.asset_meter_tag_id}>{tag.tag_name}</option>)}</select></label>}
             <label>タグ名<input autoFocus maxLength={40} value={tagDraft.name} placeholder="例：動力" onChange={(event) => setTagDraft((current) => ({ ...current, name: event.target.value }))} /></label>
+            <label>請求明細項目<select value={tagDraft.lineItemId} onChange={(event) => setTagDraft((current) => ({ ...current, lineItemId: event.target.value }))}><option value="">未設定（小分類の項目を使用）</option>{billingLineItems.filter((line) => line.utility_category === activeSubItem?.category && !line.is_surcharge).map((line) => <option key={line.asset_billing_line_item_id} value={line.asset_billing_line_item_id}>{line.display_name || line.line_item_name}</option>)}</select></label>
             <fieldset className="meter-tag-color-field"><legend>色</legend><div className="meter-tag-palette" role="radiogroup" aria-label="タグの色">{meterTagPalette.map((color, index) => <button key={`${color}-${index}`} type="button" role="radio" aria-checked={tagDraft.color === color} aria-label={`色 ${color}`} className={tagDraft.color === color ? "selected" : ""} style={{ backgroundColor: color }} onClick={() => setTagDraft((current) => ({ ...current, color }))} />)}</div><span className="meter-tag-preview" style={{ backgroundColor: tagDraft.color, color: readableTextColor(tagDraft.color) }}>{tagDraft.name.trim() || "タグ"}</span></fieldset>
           </div>
           <footer>
@@ -4639,14 +4720,13 @@ function SettingsView({
             <label>按分方法<select value={allocationMethod} onChange={(event) => { const method = event.target.value as "area" | "ratio" | "meter_usage"; setAllocationMethod(method); if (method === "meter_usage" && allocationSourceRows.length < 2) setAllocationSourceRows([emptyAllocationSourceRow(), emptyAllocationSourceRow()]); }}><option value="area">面積（㎡）で按分</option><option value="ratio">任意の比率で按分</option><option value="meter_usage">按分用メーターの使用量で按分</option></select></label>
             {allocationMethod === "meter_usage" ? <>
               <div className="meter-allocation-list meter-source-list">
-                <div className="meter-source-head"><span>按分名</span><span>タグ</span><span>紐づけ先（区画・共用部）</span><span /></div>
-                {allocationSourceRows.map((row, rowIndex) => <div className="meter-source-row" key={row.key}>
+                <div className="meter-source-head draggable-source-head"><span /><span>按分名</span><span>タグ</span><span>紐づけ先（区画・共用部）</span><span /></div>
+                {allocationSourceRows.map((row) => <div className={`meter-source-row draggable-source-row ${draggingAllocationSourceKey === row.key ? "is-dragging" : ""}`} key={row.key} onDragOver={(event) => { if (draggingAllocationSourceKey) event.preventDefault(); }} onDrop={(event) => { event.preventDefault(); const sourceKey = draggingAllocationSourceKey || event.dataTransfer.getData("text/plain"); setDraggingAllocationSourceKey(null); if (!sourceKey || sourceKey === row.key) return; setAllocationSourceRows((current) => { const from = current.findIndex((candidate) => candidate.key === sourceKey); const to = current.findIndex((candidate) => candidate.key === row.key); if (from < 0 || to < 0) return current; const next = [...current]; const [moved] = next.splice(from, 1); next.splice(to, 0, moved); return next; }); }}>
+                  <span className="drag-handle" draggable role="button" tabIndex={0} aria-label={`${row.name || "按分用メーター"}をドラッグして並べ替え`} title="ドラッグして並べ替え" onDragStart={(event) => { setDraggingAllocationSourceKey(row.key); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", row.key); }} onDragEnd={() => setDraggingAllocationSourceKey(null)}>⠿</span>
                   <input type="text" maxLength={80} value={row.name} placeholder="例：按分用①" onChange={(event) => setAllocationSourceRows((current) => current.map((candidate) => candidate.key === row.key ? { ...candidate, name: event.target.value } : candidate))} />
                   <select disabled={row.unitId === "__common__"} value={row.tagId} onChange={(event) => setAllocationSourceRows((current) => current.map((candidate) => candidate.key === row.key ? { ...candidate, tagId: event.target.value } : candidate))}><option value="">—</option>{tags.map((tag) => <option key={tag.asset_meter_tag_id} value={tag.asset_meter_tag_id}>{tag.tag_name}</option>)}</select>
                   <select value={row.unitId} onChange={(event) => setAllocationSourceRows((current) => current.map((candidate) => candidate.key === row.key ? { ...candidate, unitId: event.target.value, ...(event.target.value === "__common__" ? { tagId: "" } : {}) } : candidate))}><option value="">選択してください</option><option value="__common__">共用部</option>{sortedUnits.map((unit) => <option key={unit.unit_id} value={unit.unit_id}>{unitOptionLabel(unit)}</option>)}</select>
                   <span className="meter-source-actions">
-                    <button type="button" disabled={rowIndex === 0} aria-label={`${row.name || "按分用メーター"}を上へ移動`} onClick={() => setAllocationSourceRows((current) => { const next = [...current]; [next[rowIndex - 1], next[rowIndex]] = [next[rowIndex], next[rowIndex - 1]]; return next; })}>↑</button>
-                    <button type="button" disabled={rowIndex === allocationSourceRows.length - 1} aria-label={`${row.name || "按分用メーター"}を下へ移動`} onClick={() => setAllocationSourceRows((current) => { const next = [...current]; [next[rowIndex], next[rowIndex + 1]] = [next[rowIndex + 1], next[rowIndex]]; return next; })}>↓</button>
                     <button type="button" className="danger-text" disabled={allocationSourceRows.length <= 2} onClick={() => {
                       if (row.sourceMeterId) setRemovedAllocationSourceMeterIds((current) => [...current, row.sourceMeterId]);
                       setAllocationSourceRows((current) => current.filter((candidate) => candidate.key !== row.key));
@@ -4655,14 +4735,30 @@ function SettingsView({
                 </div>)}
               </div>
               <button type="button" className="meter-source-add" onClick={() => setAllocationSourceRows((current) => [...current, emptyAllocationSourceRow()])}>＋ メーターを追加</button>
+              <div className="allocation-target-tag-settings">
+                <h3>紐づけ先ごとの請求明細</h3>
+                <p>同じ区画に複数の按分用メーターがある場合も、区画ごとに一度だけ設定します。</p>
+                {[...new Set(allocationSourceRows.map((row) => row.unitId).filter((id) => id && id !== "__common__"))].map((targetId) => {
+                  const targetRows = allocationSourceRows.filter((row) => row.unitId === targetId);
+                  const tagIds = targetRows.map((row) => row.tagId);
+                  const canUseTagLineItem = tagIds.every((tagId) => Boolean(tags.find((tag) => tag.asset_meter_tag_id === tagId)?.asset_billing_line_item_id)) && new Set(tagIds).size === 1;
+                  const target = sortedUnits.find((unit) => unit.unit_id === targetId);
+                  return <label className="allocation-target-tag-row" key={targetId}>
+                    <span>{target ? unitOptionLabel(target) : targetId}</span>
+                    <span className="allocation-target-tag-toggle"><span>タグの明細を採用</span><input type="checkbox" checked={Boolean(allocationTagBillingByUnit[targetId])} onChange={(event) => setAllocationTagBillingByUnit((current) => ({ ...current, [targetId]: event.target.checked }))} /></span>
+                    {allocationTagBillingByUnit[targetId] && !canUseTagLineItem && <small className="allocation-tag-warning">紐づく全メーターに同じタグを指定し、そのタグの請求明細項目を設定してください。</small>}
+                  </label>;
+                })}
+              </div>
             </> : <div className="meter-allocation-list">
-              <div className="meter-allocation-head"><span>選択</span><span>区画</span><span>{allocationMethod === "area" ? "面積（㎡）" : "比率"}</span></div>
+              <div className="meter-allocation-head with-tag-billing"><span>選択</span><span>区画</span><span>{allocationMethod === "area" ? "面積（㎡）" : "比率"}</span><span>タグ明細採用</span></div>
               {sortedUnits.map((unit) => {
                 const selected = allocationWeights[unit.unit_id] !== undefined;
-                return <div className="meter-allocation-row" key={unit.unit_id}>
+                return <div className="meter-allocation-row with-tag-billing" key={unit.unit_id}>
                   <input type="checkbox" aria-label={`${unitOptionLabel(unit)}を選択`} checked={selected} onChange={(event) => setAllocationWeights((current) => { const next = { ...current }; if (event.target.checked) next[unit.unit_id] = allocationMethod === "area" ? String(unit.rentable_area_sqm ?? "") : "1"; else delete next[unit.unit_id]; return next; })} />
                   <span>{unitOptionLabel(unit)}</span>
                   {allocationMethod === "area" ? <strong className={Number(unit.rentable_area_sqm) > 0 ? "" : "allocation-missing"}>{unit.rentable_area_sqm == null ? "未登録" : Number(unit.rentable_area_sqm).toLocaleString("ja-JP")}</strong> : <input type="number" min="1" step="1" disabled={!selected} value={selected ? allocationWeights[unit.unit_id] : ""} onChange={(event) => setAllocationWeights((current) => ({ ...current, [unit.unit_id]: event.target.value }))} />}
+                  <input type="checkbox" aria-label={`${unitOptionLabel(unit)}でタグの明細を採用`} checked={Boolean(allocationTagBillingByUnit[unit.unit_id])} disabled={!selected} onChange={(event) => setAllocationTagBillingByUnit((current) => ({ ...current, [unit.unit_id]: event.target.checked }))} />
                 </div>;
               })}
             </div>}
@@ -5127,6 +5223,7 @@ function MonthlyMeterReadingTable({
   variablePriceForUnpricedOnly: boolean;
   taxMode: TaxMode;
   amountCalculationScope: AmountCalculationScope;
+  invoiceByMeterTag?: boolean;
   taxRoundingMode: "none" | "floor" | "round" | "ceil";
   columnStorageUserId: string;
   confirmed: boolean;
@@ -5346,6 +5443,8 @@ function expandExchangeMeterRows(
 
 function CustomItemTable(props: {
   viewMode?: 'reference' | 'input';
+  tagFilter?: boolean;
+  selectedTagIds?: string[];
   billingMonth: string;
   meters: MeterReadingRow[];
   contracts: ContractUnit[];
@@ -5361,6 +5460,7 @@ function CustomItemTable(props: {
   variablePriceForUnpricedOnly: boolean;
   taxMode: TaxMode;
   amountCalculationScope: AmountCalculationScope;
+  invoiceByMeterTag?: boolean;
   taxRoundingMode: "none" | "floor" | "round" | "ceil";
   values: Record<string, string>;
   exchangeReadingDrafts?: Record<string, Record<string, string>>;
@@ -5383,10 +5483,10 @@ function CustomItemTable(props: {
   layoutMeters?: MeterReadingRow[];
 }) {
   const {
-    viewMode = 'reference',
+    viewMode = 'reference', tagFilter = false, selectedTagIds = [],
     billingMonth, meters, contracts, turnoverContracts, turnoverPeriod, turnoverDemo, category,
     billingFrequency, lineItemId, unitPriceOverride, defaultUnitPrice, defaultPriceMode,
-    variablePriceForUnpricedOnly, taxMode, amountCalculationScope, taxRoundingMode, values,
+    variablePriceForUnpricedOnly, taxMode, amountCalculationScope, invoiceByMeterTag = false, taxRoundingMode, values,
     exchangeReadingDrafts, advancedTenantIds, saveStates, confirmed, usageHistory,
     rolloverValues, columnStorageUserId, usageOnly, onChange, onBlur,
     onExchangeInstalledChange, onExchangeInstalledBlur, onToggleTenantAdvance, section, layoutMeters,
@@ -5435,6 +5535,15 @@ function CustomItemTable(props: {
           : contract.unit?.unit_id === meter.assignments[0]?.unit_id,
     );
   const settlementTenantIds = new Set(contracts.filter((contract) => contract.settlement_lease_contract_unit_id).map((contract) => contract.contract?.tenant_id).filter((id): id is string => Boolean(id)));
+  const displayTagKeyForMeter = (meter: MeterReadingRow) => invoiceByMeterTag || meter.use_tag_billing_line_item
+    ? meter.tag?.asset_meter_tag_id ?? "__untagged__" : "__default__";
+  const displayTagKeyForAssignment = (parent: MeterReadingRow, assignment: MeterReadingRow["assignments"][number]) => {
+    if (assignment.use_tag_billing_line_item) {
+      const source = (layoutMeters ?? meters).find((meter) => meter.asset_meter_id === assignment.allocation_source_meter_id);
+      return source?.tag?.asset_meter_tag_id ?? parent.tag?.asset_meter_tag_id ?? "__untagged__";
+    }
+    return invoiceByMeterTag ? parent.tag?.asset_meter_tag_id ?? "__untagged__" : "__default__";
+  };
   const splitBillingTenantIdsWithMultipleGroups = new Set([...splitBillingTenantIds, ...settlementTenantIds].filter((tenantId) => {
     const groups = new Set((layoutMeters ?? meters).flatMap((meter) => meter.assignments.flatMap((assignment) => {
       const contract = contracts.find((candidate) => candidate.unit?.unit_id === assignment.unit_id || candidate.member_unit_ids?.includes(assignment.unit_id));
@@ -5442,12 +5551,38 @@ function CustomItemTable(props: {
     })));
     return groups.size > 1;
   }));
+  const tagSplitTenantIds = new Set<string>();
+  if (invoiceByMeterTag || meters.some((meter) => meter.use_tag_billing_line_item || meter.assignments.some((assignment) => assignment.use_tag_billing_line_item))) {
+    const tagsByTenant = new Map<string, Set<string>>();
+    for (const meter of layoutMeters ?? meters) {
+      const tenantId = contractFor(meter)?.contract?.tenant_id;
+      if (!tenantId || meter.is_rate_source || meter.is_allocation_source || isAllocationDisplayParent(meter)) continue;
+      const tags = tagsByTenant.get(tenantId) ?? new Set<string>();
+      tags.add(displayTagKeyForMeter(meter));
+      tagsByTenant.set(tenantId, tags);
+      if (meter.use_tag_billing_line_item) tagSplitTenantIds.add(tenantId);
+    }
+    for (const parent of layoutMeters ?? meters) {
+      if (!isAllocationDisplayParent(parent)) continue;
+      for (const assignment of parent.assignments) {
+        const tenantId = contracts.find((contract) => contract.unit?.unit_id === assignment.unit_id || contract.member_unit_ids?.includes(assignment.unit_id))?.contract?.tenant_id;
+        if (!tenantId) continue;
+        const tags = tagsByTenant.get(tenantId) ?? new Set<string>();
+        tags.add(displayTagKeyForAssignment(parent, assignment));
+        tagsByTenant.set(tenantId, tags);
+        if (assignment.use_tag_billing_line_item) tagSplitTenantIds.add(tenantId);
+      }
+    }
+    for (const [tenantId, tags] of tagsByTenant) if (tags.size > 1) tagSplitTenantIds.add(tenantId);
+  }
   // この小分類で複数の請求グループへメーターを結び付けた場合だけ区画合計を表示する。
-  const showsSplitUnitTotals = amountCalculationScope === "tenant" && splitBillingTenantIdsWithMultipleGroups.size > 0;
+  const showsSplitUnitTotals = amountCalculationScope === "tenant" && (splitBillingTenantIdsWithMultipleGroups.size > 0 || tagSplitTenantIds.size > 0);
   const showsUnitUsage = amountCalculationScope === "unit" || showsSplitUnitTotals;
   const showsUnitAmount = amountCalculationScope !== "tenant" || showsSplitUnitTotals;
   const isSplitBillingContract = (contract: ContractUnit | undefined) =>
     Boolean(contract?.contract?.tenant_id && splitBillingTenantIdsWithMultipleGroups.has(contract.contract.tenant_id));
+  const isTagSplitContract = (contract: ContractUnit | undefined) =>
+    Boolean(contract?.contract?.tenant_id && tagSplitTenantIds.has(contract.contract.tenant_id));
   const unitKey = (meter: MeterReadingRow) => {
     if (isAllocationDisplayParent(meter)) return `allocation-parent-${meter.asset_meter_id}`;
     if (meter.is_allocation_source && !isCombinedPositionSource(meter)) return `allocation-source-${meter.asset_meter_id}`;
@@ -5525,7 +5660,7 @@ function CustomItemTable(props: {
   };
   const allAllocationResults = meters.flatMap((parent) => {
     if (!isAllocationDisplayParent(parent)) return [];
-    return parent.assignments.flatMap((assignment) => {
+    return parent.assignments.filter((assignment, index, assignments) => assignments.findIndex((candidate) => candidate.unit_id === assignment.unit_id) === index).flatMap((assignment) => {
       const combinedPositionSource = isCombinedAllocationParent(parent)
         ? parent.allocation_common_source_meter_ids
             .map((id) => meters.find((candidate) => candidate.asset_meter_id === id))
@@ -5553,12 +5688,15 @@ function CustomItemTable(props: {
   const combinedResults = new Map(allAllocationResults
     .filter((result) => isCombinedPositionSource(result.source))
     .map((result) => [result.source.asset_meter_id, result]));
-  const allocationResults = allAllocationResults.filter((result) => !isCombinedPositionSource(result.source));
+  const allocationResults = allAllocationResults.filter((result) => !isCombinedPositionSource(result.source) && (!selectedTagIds.length ||
+    selectedTagIds.includes(result.parent.tag?.asset_meter_tag_id ?? "__untagged__") ||
+    result.parent.assignments.some((assignment) => assignment.unit_id === result.assignment.unit_id && selectedTagIds.includes(meters.find((meter) => meter.asset_meter_id === assignment.allocation_source_meter_id)?.tag?.asset_meter_tag_id ?? "__untagged__"))));
   // A unit can receive an allocation without having a regular meter of its own.
   const allocationOnlyResults = allocationResults.filter((result) => !meters.some((meter) =>
     !isAllocationDisplayParent(meter) && !meter.is_allocation_source && !meter.is_rate_source &&
     meter.assignments[0]?.unit_id === result.assignment.unit_id,
-  )).sort((left, right) => contracts.indexOf(left.contract) - contracts.indexOf(right.contract));
+  )).sort((left, right) => contracts.indexOf(left.contract) - contracts.indexOf(right.contract)
+    || displayTagKeyForAssignment(left.parent, left.assignment).localeCompare(displayTagKeyForAssignment(right.parent, right.assignment), "ja-JP"));
   const attachedAllocationResults = allocationResults.filter((result) => !allocationOnlyResults.includes(result));
   const displayedMeterUsage = (meter: MeterReadingRow) => combinedResults.get(meter.asset_meter_id)?.usage ?? meterUsage(meter);
   // contracts は asset_billing_tenant_order（KANAMEのテナント請求順）で読み込まれている。
@@ -5604,14 +5742,23 @@ function CustomItemTable(props: {
     return unitId ? `vacant:${unitId}` : `vacant:${meter.asset_meter_id}`;
   };
   const billingOrderForMeter = (meter: MeterReadingRow) => displayOrder.get(displayOrderKeyForMeter(meter)) ?? Number.MAX_SAFE_INTEGER;
+  const tagOrderForMeter = (meter: MeterReadingRow) => {
+    const tenantId = contractFor(meter)?.contract?.tenant_id;
+    return tenantId && tagSplitTenantIds.has(tenantId) && !splitBillingTenantIdsWithMultipleGroups.has(tenantId)
+      ? displayTagKeyForMeter(meter) === "__default__" ? "\uffff" : meter.tag?.tag_name ?? "\ufffe"
+      : "";
+  };
   const orderedMeters = orderAllocationMeterBlocks([...meters].sort((left, right) =>
     Number(right.is_rate_source) - Number(left.is_rate_source) ||
     billingOrderForMeter(left) - billingOrderForMeter(right) ||
+    (contractFor(left)?.contract?.tenant_id === contractFor(right)?.contract?.tenant_id
+      ? tagOrderForMeter(left).localeCompare(tagOrderForMeter(right), "ja-JP")
+        || (tagOrderForMeter(left) ? (left.tag?.asset_meter_tag_id ?? "").localeCompare(right.tag?.asset_meter_tag_id ?? "") : 0) : 0) ||
     (left.turnoverPart && right.turnoverPart && left.assignments[0]?.unit_id === right.assignments[0]?.unit_id
       ? left.turnoverPart.index - right.turnoverPart.index : 0) ||
     left.sort_order - right.sort_order ||
     left.meter_code.localeCompare(right.meter_code, "ja-JP", { numeric: true }),
-  ));
+  )).filter((meter) => viewMode === "input" || (!isAllocationDisplayParent(meter) && !meter.is_allocation_source && !isCombinedAllocationSource(meter, meters)));
   const allocationOwnerFor = (meter: MeterReadingRow) => isAllocationDisplayParent(meter)
     ? meter
     : !isCombinedPositionSource(meter) && (meter.is_allocation_source || isCombinedAllocationSource(meter, meters))
@@ -5632,6 +5779,18 @@ function CustomItemTable(props: {
     return rank >= 0 && rank < 3 ? `unit-price-rank-${rank + 1}` : "";
   };
   type AllocationResult = (typeof allocationResults)[number];
+  const displayTagKeyForAllocation = (result: AllocationResult) => displayTagKeyForAssignment(result.parent, result.assignment);
+  const allocationBreakdown = (result: AllocationResult) => {
+    const sources = result.parent.assignments
+      .filter((assignment) => assignment.unit_id === result.assignment.unit_id && assignment.allocation_source_meter_id)
+      .map((assignment) => meters.find((meter) => meter.asset_meter_id === assignment.allocation_source_meter_id))
+      .filter((meter): meter is MeterReadingRow => Boolean(meter));
+    return <details className="allocation-breakdown"><summary>按分内訳</summary>
+      <div>元メーター: {result.parent.meter_label ?? result.parent.meter_code}／使用量 {formatUsage(rawChargeUsage(result.parent), result.digits)}</div>
+      {sources.map((source) => <div key={source.asset_meter_id}>{source.meter_label ?? source.meter_code}: {formatUsage(rawMeterUsage(source), result.digits)}</div>)}
+      <div>按分結果: {formatUsage(result.usage, result.digits)}</div>
+    </details>;
+  };
   const chargeForMeters = (targetMeters: MeterReadingRow[], targetAllocations: AllocationResult[] = []) => {
     const first = targetMeters[0] ?? targetAllocations[0]?.parent;
     if (!first) return { usage: 0, amount: 0, groups: [] };
@@ -5715,11 +5874,60 @@ function CustomItemTable(props: {
   });
   const nonBillableAllocations = allocationResults.filter((result) => !isContractCategoryBillable(result.contract, category));
   const allTotals = totalsFor(billableMeters, allocationResults);
+  if (tagFilter) {
+    // フィルター中の使用量合計は表示中のメーターを対象にする。
+    // 按分用メーターは請求額には含めず、検針した使用量だけを表示する。
+    allTotals.meterUsage = billableMeters.reduce((sum, meter) => sum + displayedMeterUsage(meter), 0)
+      + allocationResults.reduce((sum, result) => sum + result.usage, 0);
+  }
   const vacantTotals = totalsFor(vacantMeters);
   const nonBillableTotals = totalsFor(nonBillableMeters, nonBillableAllocations);
   const tenantTotals = Object.fromEntries(Object.keys(allTotals).map((key) => [key,
     allTotals[key as keyof typeof allTotals] - vacantTotals[key as keyof typeof vacantTotals] - nonBillableTotals[key as keyof typeof nonBillableTotals],
   ])) as typeof allTotals;
+  const tagTotals = (() => {
+    if (!invoiceByMeterTag && tagSplitTenantIds.size === 0) return [];
+    const groups = new Map<string, { tagId: string; tagName: string; tagColor: string | null; meters: MeterReadingRow[]; allocations: AllocationResult[] }>();
+    for (const meter of billableMeters) {
+      const contract = contractFor(meter);
+      const tenantId = contract?.contract?.tenant_id;
+      if (!tenantId || !isContractCategoryBillable(contract, category)) continue;
+      const tagId = displayTagKeyForMeter(meter);
+      const key = `${tenantId}\u0000${billingKey(meter)}\u0000${tagId}`;
+      const group = groups.get(key) ?? { tagId, tagName: meter.tag?.tag_name ?? "タグなし", tagColor: meter.tag?.color ?? null, meters: [], allocations: [] };
+      group.meters.push(meter);
+      groups.set(key, group);
+    }
+    for (const allocation of allocationResults) {
+      const tenantId = allocation.contract.contract?.tenant_id;
+      if (!tenantId || !isContractCategoryBillable(allocation.contract, category)) continue;
+      const tagId = displayTagKeyForAllocation(allocation);
+      const key = `${tenantId}\u0000${billingGroupKey(allocation.contract)}\u0000${tagId}`;
+      const tag = allocation.assignment.use_tag_billing_line_item ? allocation.source.tag : allocation.parent.tag;
+      const group = groups.get(key) ?? { tagId, tagName: tag?.tag_name ?? "タグなし", tagColor: tag?.color ?? null, meters: [], allocations: [] };
+      group.allocations.push(allocation);
+      groups.set(key, group);
+    }
+    const totals = new Map<string, { tagId: string; tagName: string; tagColor: string | null; usage: number; amount: number }>();
+    for (const group of groups.values()) {
+      const charge = chargeForMeters(group.meters, group.allocations);
+      const total = totals.get(group.tagId) ?? { tagId: group.tagId, tagName: group.tagName, tagColor: group.tagColor, usage: 0, amount: 0 };
+      total.usage += charge.usage;
+      total.amount += charge.amount;
+      totals.set(group.tagId, total);
+    }
+    return [...totals.values()].sort((left, right) => left.tagName.localeCompare(right.tagName, "ja-JP"));
+  })();
+  if (invoiceByMeterTag || tagSplitTenantIds.size > 0) {
+    tenantTotals.tenantUsage = tagTotals.reduce((sum, tag) => sum + tag.usage, 0);
+    tenantTotals.tenantAmount = tagTotals.reduce((sum, tag) => sum + tag.amount, 0);
+    tenantTotals.amount = tenantTotals.tenantAmount;
+    tenantTotals.exclusiveAmount = tenantTotals.tenantAmount;
+    allTotals.amount = tenantTotals.tenantAmount + vacantTotals.amount + nonBillableTotals.amount;
+    allTotals.exclusiveAmount = allTotals.amount;
+    allTotals.tenantUsage = tenantTotals.tenantUsage + vacantTotals.tenantUsage + nonBillableTotals.tenantUsage;
+    allTotals.tenantAmount = tenantTotals.tenantAmount + vacantTotals.tenantAmount + nonBillableTotals.tenantAmount;
+  }
   const totalRows = [
     { label: "総合計", totals: allTotals },
     { label: "空室合計", totals: vacantTotals },
@@ -5742,8 +5950,16 @@ function CustomItemTable(props: {
     const allocationResultsForTenant = contract?.contract?.tenant_id
       ? allocationResults.filter((result) => result.contract.contract?.tenant_id === contract.contract?.tenant_id)
       : [];
-    const charge = chargeForMeters(unitMeters, allocationResultsForUnit);
-    const tenantCharge = chargeForMeters(tenantMeters, allocationResultsForTenant);
+    const chargeByTag = (targetMeters: MeterReadingRow[], targetAllocations: AllocationResult[]) => {
+      const keys = [...new Set([...targetMeters.map(displayTagKeyForMeter), ...targetAllocations.map(displayTagKeyForAllocation)])];
+      const charges = keys.map((key) => chargeForMeters(
+        targetMeters.filter((row) => displayTagKeyForMeter(row) === key),
+        targetAllocations.filter((row) => displayTagKeyForAllocation(row) === key),
+      ));
+      return { usage: charges.reduce((sum, item) => sum + item.usage, 0), amount: charges.reduce((sum, item) => sum + item.amount, 0) };
+    };
+    const charge = isTagSplitContract(contract) ? chargeByTag(unitMeters, allocationResultsForUnit) : chargeForMeters(unitMeters, allocationResultsForUnit);
+    const tenantCharge = isTagSplitContract(contract) ? chargeByTag(tenantMeters, allocationResultsForTenant) : chargeForMeters(tenantMeters, allocationResultsForTenant);
     const previousUsage = unitMeters.reduce((sum, row) => sum + displayedPreviousUsage(row), 0)
       + allocationResultsForUnit.reduce((sum, result) => sum + (result.previous ?? 0), 0);
     const previousYearUsage = unitMeters.reduce((sum, row) => sum + displayedPreviousYearUsage(row), 0)
@@ -5769,6 +5985,8 @@ function CustomItemTable(props: {
     const inputMeters = [...meters].sort((left, right) => left.sort_order - right.sort_order
       || left.meter_code.localeCompare(right.meter_code, 'ja-JP', { numeric: true })
       || left.asset_meter_id.localeCompare(right.asset_meter_id));
+    const inputShowsReadings = inputMeters.some((meter) => effectiveInputMode(meter) === 'reading');
+    const inputUsageTotal = inputMeters.reduce((sum, meter) => sum + meterUsage(meter), 0);
     const focusAdjacent = (event: KeyboardEvent<HTMLInputElement>) => {
       if (!['Enter', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
       event.preventDefault();
@@ -5777,8 +5995,23 @@ function CustomItemTable(props: {
       const next = inputs[index + (event.key === 'ArrowUp' ? -1 : 1)];
       next?.focus(); next?.select();
     };
-    return <div className="table-wrap meter-input-table-wrap"><table className="workspace-data-table meter-input-table">
-      <thead><tr><th>メーター番号</th><th>テナント名</th><th>階</th><th>区画</th><th>前回値</th><th>今回入力</th><th>使用量</th><th>保存</th></tr></thead>
+    return <div className="table-wrap meter-input-table-wrap"><ResizableTable className="workspace-data-table meter-input-table" storageKey="readings-input-v2" storageUserId={columnStorageUserId} columnGroups={[
+      'meter', 'tenant', 'floor', 'unit', ...(inputShowsReadings ? ['usage', 'usage'] : []), 'usage', 'previous-usage', 'previous-ratio', 'year-usage', 'year-ratio',
+    ]}>
+      <thead><tr>
+        <ColumnHeader rowSpan={2} columnGroup="meter">メーター番号</ColumnHeader>
+        <ColumnHeader rowSpan={2} columnGroup="tenant">テナント名</ColumnHeader>
+        <ColumnHeader rowSpan={2} columnGroup="floor">階</ColumnHeader>
+        <ColumnHeader rowSpan={2} columnGroup="unit">区画</ColumnHeader>
+        {inputShowsReadings && <ColumnHeader colSpan={2}>検針値</ColumnHeader>}
+        <ColumnHeader rowSpan={2} columnGroup="usage">使用量</ColumnHeader>
+        <ColumnHeader colSpan={2}>前月</ColumnHeader>
+        <ColumnHeader colSpan={2}>前年同月</ColumnHeader>
+      </tr><tr>
+        {inputShowsReadings && <><ColumnHeader columnGroup="usage">前月</ColumnHeader><ColumnHeader columnGroup="usage">当月</ColumnHeader></>}
+        <ColumnHeader columnGroup="previous-usage">使用量</ColumnHeader><ColumnHeader columnGroup="previous-ratio">当月比</ColumnHeader>
+        <ColumnHeader columnGroup="year-usage">使用量</ColumnHeader><ColumnHeader columnGroup="year-ratio">当月比</ColumnHeader>
+      </tr></thead>
       <tbody>{inputMeters.map((meter) => {
         const locations = meter.assignments.map((assignment) => {
           const contract = contracts.find((candidate) => assignment.tenant_id
@@ -5794,21 +6027,29 @@ function CustomItemTable(props: {
           || (key === 'tenant' && meter.is_rate_source ? '共通' : '—');
         const readingMode = effectiveInputMode(meter) === 'reading';
         const locked = (confirmed && !(turnoverDemo && meter.turnoverPart)) || Boolean(meter.specialCalculation) || turnoverMeterIds.has(meter.asset_meter_id);
-        const savedState = saveStates[meter.asset_meter_id] ?? (meter.entry ? 'saved' : 'idle');
         const previous = meter.entry?.previous_reading;
+        const previousUsage = usageHistory.previous[meter.asset_meter_id] == null ? undefined : calculatedMeterUsage(meter, meters, previousUsageFor);
+        const previousYearUsage = usageHistory.previousYear[meter.asset_meter_id] == null ? undefined : calculatedMeterUsage(meter, meters, previousYearUsageFor);
+        const currentUsage = meterUsage(meter);
         return <tr key={meter.asset_meter_id}>
           <td><strong>{meter.tag && <span className="meter-tag-badge" style={{ backgroundColor: meter.tag.color, color: readableTextColor(meter.tag.color) }}>{meter.tag.tag_name}</span>}{meter.meter_label || meter.meter_code}</strong></td>
           <td>{labels('tenant')}{meter.turnoverPart && <span className="turnover-period-note">{turnoverTenantSuffix(meter.turnoverPart)}</span>}</td>
           <td>{labels('floor')}</td><td>{labels('unit')}</td>
-          <td className="numeric">{meter.exchangePart?.side === 'new'
+          {inputShowsReadings && <td className="numeric">{readingMode && meter.exchangePart?.side === 'new'
             ? <input className="reading-input" inputMode="decimal" aria-label={`${meter.meter_code}の設置時指針`} disabled={confirmed} value={exchangeReadingDrafts?.[meter.exchangePart.originalMeterId]?.installed ?? String(previous ?? '')} onChange={(event) => onExchangeInstalledChange?.(meter, event.target.value)} onBlur={() => onExchangeInstalledBlur?.(meter)} onKeyDown={focusAdjacent} />
-            : readingMode && previous != null ? formatUsage(Number(previous), meterReadingDecimalDigits(meter)) : '—'}</td>
-          <td className="reading-entry-cell"><input className="reading-input" inputMode="decimal" aria-label={`${meter.meter_code}の今回入力`} disabled={locked} value={values[meter.asset_meter_id] ?? ''} onChange={(event) => onChange(meter, event.target.value)} onBlur={() => onBlur(meter)} onKeyDown={focusAdjacent} /></td>
-          <td className="numeric">{meter.entry?.usage_amount == null ? '—' : formatUsage(Number(meter.entry.usage_amount), meter.subItem.aggregation_decimal_digits)}</td>
-          <td>{savedState === 'saving' ? '保存中' : savedState === 'error' ? 'エラー' : savedState === 'saved' ? '保存済み' : '—'}</td>
+            : readingMode && previous != null ? formatUsage(Number(previous), meterReadingDecimalDigits(meter)) : '—'}</td>}
+          {inputShowsReadings && <td className="reading-entry-cell">{readingMode ? <input className="reading-input" inputMode="decimal" aria-label={`${meter.meter_code}の当月検針値`} disabled={locked} value={values[meter.asset_meter_id] ?? ''} onChange={(event) => onChange(meter, event.target.value)} onBlur={() => onBlur(meter)} onKeyDown={focusAdjacent} /> : '—'}</td>}
+          <td className={readingMode ? 'numeric' : 'reading-entry-cell'}>{readingMode
+            ? meter.entry?.usage_amount == null ? '—' : formatUsage(Number(meter.entry.usage_amount), meter.subItem.aggregation_decimal_digits)
+            : <input className="reading-input" inputMode="decimal" aria-label={`${meter.meter_code}の使用量`} disabled={locked} value={values[meter.asset_meter_id] ?? ''} onChange={(event) => onChange(meter, event.target.value)} onBlur={() => onBlur(meter)} onKeyDown={focusAdjacent} />}</td>
+          <td className="numeric">{previousUsage == null ? '—' : formatUsage(previousUsage, meter.subItem.aggregation_decimal_digits)}</td>
+          <td className="numeric">{formatComparison(comparisonRatio(currentUsage, previousUsage))}</td>
+          <td className="numeric">{previousYearUsage == null ? '—' : formatUsage(previousYearUsage, meter.subItem.aggregation_decimal_digits)}</td>
+          <td className="numeric">{formatComparison(comparisonRatio(currentUsage, previousYearUsage))}</td>
         </tr>;
       })}</tbody>
-    </table></div>;
+      {!!inputMeters.length && <tfoot><tr className="table-total-row"><th colSpan={4 + (inputShowsReadings ? 2 : 0)}>使用量合計</th><th className="numeric">{formatUsage(inputUsageTotal, aggregationTotalDigits)}</th><th colSpan={4} /></tr></tfoot>}
+    </ResizableTable></div>;
   }
   return (
     <>
@@ -5889,6 +6130,7 @@ function CustomItemTable(props: {
             while (tenantEndIndex + 1 < orderedMeters.length && displayTenantKey(orderedMeters[tenantEndIndex + 1]) === currentTenantKey) tenantEndIndex += 1;
             const tenantMeters = orderedMeters.slice(tenantStartIndex, tenantEndIndex + 1);
             const tenantBillableMeters = tenantMeters.filter((candidate) => billableMeters.includes(candidate));
+            const tagIdOf = displayTagKeyForMeter;
             const currentFloorKey = displayFloorKey(meter);
             const firstInFloor = index === 0 || displayFloorKey(orderedMeters[index - 1]) !== currentFloorKey;
             let floorMeterCount = 1;
@@ -5903,6 +6145,12 @@ function CustomItemTable(props: {
             while (billingEndIndex + 1 < orderedMeters.length && billingKey(orderedMeters[billingEndIndex + 1]) === currentBillingKey) billingEndIndex += 1;
             const billingMeters = orderedMeters.slice(billingStartIndex, billingEndIndex + 1);
             const billingBillableMeters = billingMeters.filter((candidate) => billableMeters.includes(candidate));
+            const taggedBillingMeters = billingBillableMeters.filter((candidate) => tagIdOf(candidate) === tagIdOf(meter));
+            const firstInBillingTag = !billingMeters.slice(0, index - billingStartIndex).some((candidate) => tagIdOf(candidate) === tagIdOf(meter) && billableMeters.includes(candidate));
+            let tagGroupEndIndex = index;
+            while (tagGroupEndIndex + 1 < orderedMeters.length
+              && billingKey(orderedMeters[tagGroupEndIndex + 1]) === currentBillingKey
+              && tagIdOf(orderedMeters[tagGroupEndIndex + 1]) === tagIdOf(meter)) tagGroupEndIndex += 1;
             let billingMeterCount = 1;
             while (index + billingMeterCount < orderedMeters.length && billingKey(orderedMeters[index + billingMeterCount]) === currentBillingKey) billingMeterCount += 1;
             const unitEndIndex = index + unitMeterCount - 1;
@@ -5911,6 +6159,7 @@ function CustomItemTable(props: {
               (unitEndIndex === orderedMeters.length - 1 ||
                 tenantKey(orderedMeters[unitEndIndex + 1]) !== currentTenantKey);
             const contract = contractFor(meter);
+            const usesTagGroupTotal = isTagSplitContract(contract) && !isSplitBillingContract(contract);
             const usesUnitTotalsForBilling = amountCalculationScope !== "tenant" || isSplitBillingContract(contract);
             const price = unitPrice(meter);
             const displayPrices = unitPricesForDisplay(price, contract);
@@ -5937,8 +6186,26 @@ function CustomItemTable(props: {
             const unitMeters = billableMeters.filter((row) => unitKey(row) === currentUnitKey);
             const tenantDigits = usageDigitsForMeters(tenantBillableMeters);
             const unitCharge = unitMeters.length || allocationResultsForUnit.length ? chargeForMeters(unitMeters, allocationResultsForUnit) : { usage: 0, amount: 0, groups: [] };
-            const billingCharge = billingBillableMeters.length || allocationResultsForBilling.length ? chargeForMeters(billingBillableMeters, allocationResultsForBilling) : { usage: 0, amount: 0, groups: [] };
-            const tenantCharge = tenantBillableMeters.length || allocationResultsForTenant.length ? chargeForMeters(tenantBillableMeters, allocationResultsForTenant) : { usage: 0, amount: 0, groups: [] };
+            const billingCharge = usesTagGroupTotal
+              ? chargeForMeters(taggedBillingMeters, allocationResultsForBilling.filter((result) => displayTagKeyForAllocation(result) === tagIdOf(meter)))
+              : invoiceByMeterTag
+              ? (() => {
+                  const charges = [...new Set(billingBillableMeters.map(tagIdOf))].map((tagId) => chargeForMeters(
+                    billingBillableMeters.filter((candidate) => tagIdOf(candidate) === tagId),
+                     allocationResultsForBilling.filter((result) => displayTagKeyForAllocation(result) === tagId),
+                  ));
+                  return { usage: charges.reduce((sum, charge) => sum + charge.usage, 0), amount: charges.reduce((sum, charge) => sum + charge.amount, 0), groups: charges.flatMap((charge) => charge.groups) };
+                })()
+              : billingBillableMeters.length || allocationResultsForBilling.length ? chargeForMeters(billingBillableMeters, allocationResultsForBilling) : { usage: 0, amount: 0, groups: [] };
+            const tenantCharge = invoiceByMeterTag || isTagSplitContract(contract)
+              ? (() => {
+                  const taggedCharges = [...new Set(tenantBillableMeters.map((candidate) => `${billingKey(candidate)}\u0000${tagIdOf(candidate)}`))].map((key) => chargeForMeters(
+                    tenantBillableMeters.filter((candidate) => `${billingKey(candidate)}\u0000${tagIdOf(candidate)}` === key),
+                     allocationResultsForTenant.filter((result) => `${billingGroupKey(result.contract)}\u0000${displayTagKeyForAllocation(result)}` === key),
+                  ));
+                  return { usage: taggedCharges.reduce((sum, charge) => sum + charge.usage, 0), amount: taggedCharges.reduce((sum, charge) => sum + charge.amount, 0), groups: taggedCharges.flatMap((charge) => charge.groups) };
+                })()
+              : tenantBillableMeters.length || allocationResultsForTenant.length ? chargeForMeters(tenantBillableMeters, allocationResultsForTenant) : { usage: 0, amount: 0, groups: [] };
             const unitHasPrice = unitMeters.some((row) => unitPrice(row) != null || row.specialCalculation?.billedAmount != null || row.fixedValue?.amount != null) || allocationResultsForUnit.some((result) => result.price != null);
             const unitUsage = unitCharge.usage;
             const unitAmount = unitCharge.amount;
@@ -5947,8 +6214,8 @@ function CustomItemTable(props: {
             const billingUsage = billingCharge.usage;
             const billingAmount = billingCharge.amount;
             const billingInclusiveAmount = billingCharge.groups.reduce((sum, group) => sum + (group.inclusiveAmount ?? 0), 0);
-            const billingHasPrice = billingBillableMeters.some((row) => unitPrice(row) != null || row.specialCalculation?.billedAmount != null || row.fixedValue?.amount != null)
-              || allocationResultsForBilling.some((result) => result.price != null);
+            const billingHasPrice = (usesTagGroupTotal ? taggedBillingMeters : billingBillableMeters).some((row) => unitPrice(row) != null || row.specialCalculation?.billedAmount != null || row.fixedValue?.amount != null)
+              || allocationResultsForBilling.some((result) => (!usesTagGroupTotal || displayTagKeyForAllocation(result) === tagIdOf(meter)) && result.price != null);
             const tenantAmount = tenantCharge.amount;
             const tenantInclusiveAmount = tenantCharge.groups.reduce((sum, group) => sum + (group.inclusiveAmount ?? 0), 0);
             const previousUsage = combinedResult ? combinedResult.previous : usageHistory.previous[meter.asset_meter_id] == null
@@ -5964,7 +6231,7 @@ function CustomItemTable(props: {
               || Boolean(meter.turnoverPart && meter.entry?.usage_amount == null);
             const allocationParent = isAllocationDisplayParent(meter);
             const combinedInputParent = isCombinedAllocationParent(meter);
-            const allocationSource = Boolean(allocationOwner) && !allocationParent;
+            const allocationSource = (meter.is_allocation_source || Boolean(allocationOwner)) && !allocationParent;
             const combinedInputSource = allocationSource && Boolean(allocationOwner && isCombinedAllocationParent(allocationOwner));
             const combinedInputRowCount = combinedInputParent
               ? orderedMeters.filter((candidate) => candidate.asset_meter_id === meter.asset_meter_id || allocationOwnerFor(candidate)?.asset_meter_id === meter.asset_meter_id).length
@@ -5977,8 +6244,8 @@ function CustomItemTable(props: {
             const calculationOnly = meter.is_rate_source || allocationSource || allocationParent;
             // テナント計算をデータ分割している場合だけ、「区画合計」を物理区画単位ではなく
             // 分割データに含まれる全区画（例: A1+A2、倉庫A～D）単位で表示する。
-            const usesBillingGroupUnitTotal = amountCalculationScope === "tenant" && isSplitBillingContract(contract);
-            const displayedUnitDigits = usageDigitsForMeters(usesBillingGroupUnitTotal ? billingBillableMeters : unitMeters);
+            const usesBillingGroupUnitTotal = amountCalculationScope === "tenant" && (isSplitBillingContract(contract) || isTagSplitContract(contract));
+            const displayedUnitDigits = usageDigitsForMeters(usesTagGroupTotal ? taggedBillingMeters : usesBillingGroupUnitTotal ? billingBillableMeters : unitMeters);
             const firstInDisplayedUnitTotal = usesBillingGroupUnitTotal
               ? !calculationOnly && billingBillableMeters[0]?.asset_meter_id === meter.asset_meter_id
               : firstInUnit;
@@ -6010,14 +6277,7 @@ function CustomItemTable(props: {
             const unitAllocationResultCount = firstInUnit && unit?.unit_id && !allocationSource && !allocationParent
               ? allocationResults.filter((result) => result.assignment.unit_id === unit.unit_id).length
               : 0;
-            const inputControl = <div className="input-with-state"><div className="reading-input-actions"><input className="reading-input" inputMode="decimal" disabled={(confirmed && !(turnoverDemo && meter.turnoverPart)) || Boolean(meter.specialCalculation) || turnoverMeterIds.has(meter.asset_meter_id)} value={values[meter.asset_meter_id] ?? ""} onChange={(event) => onChange(meter, event.target.value)} onBlur={() => onBlur(meter)} onKeyDown={(event) => {
-              if (!["Enter", "ArrowUp", "ArrowDown"].includes(event.key)) return;
-              event.preventDefault();
-              const inputs = Array.from(event.currentTarget.closest("table")?.querySelectorAll<HTMLInputElement>("input.reading-input:not(:disabled)") ?? []);
-              const currentIndex = inputs.indexOf(event.currentTarget);
-              const nextInput = inputs[currentIndex + (event.key === "ArrowUp" ? -1 : 1)];
-              nextInput?.focus(); nextInput?.select();
-            }} /></div>{state === "error" && <span className="save-error" title="保存エラー" />}</div>;
+            const inputControl = <span className="numeric">{values[meter.asset_meter_id] === "" || values[meter.asset_meter_id] == null ? "—" : values[meter.asset_meter_id]}</span>;
             return (
               <Fragment key={meter.asset_meter_id}>
               <tr className={`${firstInUnit ? "unit-group-start" : ""} ${lastInUnit && !tenantAllocationResults.length ? "unit-group-end" : ""} ${firstInTenant ? "tenant-group-start" : ""} ${lastInTenant && !tenantAllocationResults.length ? "tenant-group-end" : ""} ${isVacant ? "vacant-meter-row" : ""} ${allocationSource ? "allocation-source-input-row" : ""} ${allocationParent ? "allocation-parent-input-row allocation-block-start" : ""} ${combinedInputParent || combinedInputSource ? "combined-allocation-input-row" : ""} ${allocationParent || allocationOwner ? "allocation-block-row" : ""} ${lastAllocationSource ? "allocation-block-end" : ""}`}>
@@ -6028,7 +6288,7 @@ function CustomItemTable(props: {
                         name={contract?.contract?.tenant?.tenant_name ?? "空室"}
                         contracts={tenantMeters.map((tenantMeter) => contractFor(tenantMeter)).filter((item): item is ContractUnit => Boolean(item))}
                       />}
-                      {section !== "advance" && !allocationOwner && contract?.contract?.tenant_id && turnoverPeriod && !orderedMeters.slice(0, index).some((candidate) => contractFor(candidate)?.contract?.tenant_id === contract.contract?.tenant_id) && (() => { const end = contractOccupancyDates(contract).end; const checked = advancedTenantIds?.has(contract.contract!.tenant_id) ?? false; return end && (checked || advanceEligible(turnoverPeriod.end, end)) ? <label className="advance-billing-toggle"><input type="checkbox" checked={checked} disabled={confirmed || !onToggleTenantAdvance} onChange={(event) => onToggleTenantAdvance?.(contract, event.target.checked)} />解約日までの請求を前倒し</label> : null; })()}
+                      {section !== "advance" && !allocationOwner && contract?.contract?.tenant_id && turnoverPeriod && !orderedMeters.slice(0, index).some((candidate) => contractFor(candidate)?.contract?.tenant_id === contract.contract?.tenant_id) && (() => { const end = contractOccupancyDates(contract).end; const checked = advancedTenantIds?.has(contract.contract!.tenant_id) ?? false; return end && (checked || advanceEligible(turnoverPeriod.end, end)) ? <span className="advance-billing-toggle">{checked ? "解約日までの請求を前倒し" : ""}</span> : null; })()}
                     </span>
                   </td>
                 )}
@@ -6043,7 +6303,7 @@ function CustomItemTable(props: {
                 <td className={`numeric unit-price-cell ${calculationOnly || hideDisplayedUnitPrice ? "" : unitPriceClass(price)}`}>{calculationOnly || hideDisplayedUnitPrice || isVacant && meter.turnoverPart ? "—" : formatYen(displayPrices.exclusive)}</td>
                 {showReadings && (
                   <td className="numeric reading-value">
-                    {meter.exchangePart?.side === "new" ? <div className="input-with-state"><div className="reading-input-actions"><input className="reading-input" inputMode="decimal" aria-label={`${meter.meter_code}の設置時指針`} disabled={confirmed} value={exchangeReadingDrafts?.[meter.exchangePart.originalMeterId]?.installed ?? String(meter.entry?.previous_reading ?? "")} onChange={(event) => onExchangeInstalledChange?.(meter, event.target.value)} onBlur={() => onExchangeInstalledBlur?.(meter)} onKeyDown={(event) => { if (event.key !== "Enter") return; event.preventDefault(); const nextInput = event.currentTarget.closest("tr")?.querySelector<HTMLInputElement>(".reading-entry-cell input.reading-input:not(:disabled)"); nextInput?.focus(); nextInput?.select(); }} /></div></div> : !meterUsesReading || meter.entry?.previous_reading == null ? "—" : formatUsage(Number(meter.entry.previous_reading), meterReadingDecimalDigits(meter))}
+                    {meter.exchangePart?.side === "new" ? (meter.entry?.previous_reading == null ? "—" : formatUsage(Number(meter.entry.previous_reading), meterReadingDecimalDigits(meter))) : !meterUsesReading || meter.entry?.previous_reading == null ? "—" : formatUsage(Number(meter.entry.previous_reading), meterReadingDecimalDigits(meter))}
                   </td>
                 )}
                 {showReadings && (
@@ -6052,7 +6312,12 @@ function CustomItemTable(props: {
                 <td className={meterUsesReading || combinedResult || meter.specialCalculation || meter.fixedValue ? `numeric meter-usage ${allocationSource || allocationParent ? "allocation-source-usage" : ""}` : "reading-entry-cell"}>
                   {combinedResult ? <strong>{formatUsage(currentUsage, aggregationDigits)}</strong> : meter.fixedValue ? <strong>{meter.fixedValue.usage.toLocaleString("ja-JP", { maximumFractionDigits: 20 })}</strong> : meter.specialCalculation ? <strong>{meter.entry?.usage_amount == null ? "" : formatUsage(currentUsage, aggregationDigits)}</strong> : meterUsesReading ? <strong>{meter.is_rate_source || isUnentered ? "—" : formatUsage(currentUsage, aggregationDigits)}</strong> : inputControl}
                 </td>
-                {showsUnitUsage && (combinedInputParent ? (
+                {showsUnitUsage && (usesTagGroupTotal ? (
+                  calculationOnly && firstInBillingTag ? <td className="numeric">—</td>
+                    : firstInBillingTag ? <td className={`numeric unit-total ${tagGroupEndIndex === tenantEndIndex ? "tenant-boundary" : ""}`} rowSpan={tagGroupEndIndex - index + 1}>
+                      <span className="merged-value">{formatUsage(displayedUnitUsage, displayedUnitDigits)}</span>
+                    </td> : null
+                ) : combinedInputParent ? (
                   <td className={`numeric unit-total combined-allocation-total ${unitEndsTenant ? "tenant-boundary" : ""}`} rowSpan={combinedInputRowCount}>
                     <span className="merged-value">{formatUsage(meterUsage(meter), aggregationDigits)}</span>
                   </td>
@@ -6063,7 +6328,12 @@ function CustomItemTable(props: {
                     <span className="merged-value">{specialResultMissing ? "" : unit && usesUnitTotalsForBilling ? formatUsage(displayedUnitUsage, displayedUnitDigits) : "—"}</span>
                   </td>
                 ) : null)}
-                {showsUnitAmount && (calculationOnly ? (
+                {showsUnitAmount && (usesTagGroupTotal ? (
+                  calculationOnly && firstInBillingTag ? <td className="numeric">—</td>
+                    : firstInBillingTag ? <td className={`numeric unit-amount ${tagGroupEndIndex === tenantEndIndex ? "tenant-boundary" : ""}`} rowSpan={tagGroupEndIndex - index + 1}>
+                      <span className="merged-value">{displayedUnitHasPrice ? formatYen(displayedUnitAmount) : "未設定"}</span>
+                    </td> : null
+                ) : calculationOnly ? (
                   <td className="numeric">—</td>
                 ) : firstInDisplayedUnitTotal ? (
                   <td className={`numeric unit-amount ${unitEndsTenant ? "tenant-boundary" : ""}`} rowSpan={displayedUnitTotalRowSpan}>
@@ -6085,7 +6355,7 @@ function CustomItemTable(props: {
               </tr>
               {tenantAllocationResults.map((result) => (
                 <tr className="unit-group-end tenant-group-end" key={`allocation-result:${result.parent.asset_meter_id}:${result.assignment.unit_id}`}>
-                  <td><strong className="meter-code-with-tag">{result.source.tag && <span className="meter-tag-badge" style={{ backgroundColor: result.source.tag.color, color: readableTextColor(result.source.tag.color) }}>{result.source.tag.tag_name}</span>}<span className="allocation-result-meter-code">└{result.parent.meter_label ?? result.parent.meter_code} 按分</span></strong></td>
+                  <td><strong className="meter-code-with-tag">{result.source.tag && <span className="meter-tag-badge" style={{ backgroundColor: result.source.tag.color, color: readableTextColor(result.source.tag.color) }}>{result.source.tag.tag_name}</span>}<span className="allocation-result-meter-code">└{result.parent.meter_label ?? result.parent.meter_code} 按分</span></strong>{allocationBreakdown(result)}</td>
                   {showsInclusiveAndExclusiveAmounts && <td className={`numeric unit-price-cell ${unitPriceClass(result.price)}`}>{unitPricesForDisplay(result.price, result.contract).inclusive == null ? "—" : formatYen(unitPricesForDisplay(result.price, result.contract).inclusive)}</td>}
                   <td className={`numeric unit-price-cell ${unitPriceClass(result.price)}`}>{formatYen(unitPricesForDisplay(result.price, result.contract).exclusive)}</td>
                   {showReadings && <><td className="numeric reading-value">—</td><td className="numeric reading-value">—</td></>}
@@ -6104,33 +6374,40 @@ function CustomItemTable(props: {
             const prices = unitPricesForDisplay(result.price, result.contract);
             const tenantKey = (row: AllocationResult) => row.contract.contract?.tenant_id ?? row.assignment.unit_id;
             const unitKey = (row: AllocationResult) => `${tenantKey(row)}:${row.assignment.unit_id}:${isSplitBillingContract(row.contract) ? billingGroupKey(row.contract) : ""}`;
+            const chargeKey = (row: AllocationResult) => `${unitKey(row)}:${isTagSplitContract(row.contract) ? displayTagKeyForAllocation(row) : ""}`;
             const floorKey = (row: AllocationResult) => `${tenantKey(row)}:${row.contract.unit?.floor_label ?? ""}`;
             const firstInTenant = index === 0 || tenantKey(allocationOnlyResults[index - 1]) !== tenantKey(result);
             const lastInTenant = index === allocationOnlyResults.length - 1 || tenantKey(allocationOnlyResults[index + 1]) !== tenantKey(result);
             const firstInUnit = index === 0 || unitKey(allocationOnlyResults[index - 1]) !== unitKey(result);
             const lastInUnit = index === allocationOnlyResults.length - 1 || unitKey(allocationOnlyResults[index + 1]) !== unitKey(result);
+            const firstInChargeGroup = index === 0 || chargeKey(allocationOnlyResults[index - 1]) !== chargeKey(result);
+            const chargeGroupEndsUnit = index === allocationOnlyResults.length - 1 || unitKey(allocationOnlyResults[index + 1]) !== unitKey(result);
             const firstInFloor = index === 0 || floorKey(allocationOnlyResults[index - 1]) !== floorKey(result);
             const tenantResults = allocationOnlyResults.filter((row) => tenantKey(row) === tenantKey(result));
             const unitResults = allocationOnlyResults.filter((row) => unitKey(row) === unitKey(result));
+            const chargeResults = allocationOnlyResults.filter((row) => chargeKey(row) === chargeKey(result));
             const floorResults = allocationOnlyResults.filter((row) => floorKey(row) === floorKey(result));
             const nextAfterUnit = allocationOnlyResults[index + unitResults.length];
             const unitEndsTenant = firstInUnit && (!nextAfterUnit || tenantKey(nextAfterUnit) !== tenantKey(result));
             const nextAfterFloor = allocationOnlyResults[index + floorResults.length];
             const floorEndsTenant = firstInFloor && (!nextAfterFloor || tenantKey(nextAfterFloor) !== tenantKey(result));
-            const unitCharge = chargeForMeters([], unitResults);
-            const tenantCharge = chargeForMeters([], tenantResults);
-            const unitDigits = Math.max(...unitResults.map((row) => row.digits));
+            const unitCharge = chargeForMeters([], chargeResults);
+            const tenantCharges = isTagSplitContract(result.contract)
+              ? [...new Set(tenantResults.map(chargeKey))].map((key) => chargeForMeters([], tenantResults.filter((row) => chargeKey(row) === key)))
+              : [chargeForMeters([], tenantResults)];
+            const tenantCharge = { usage: tenantCharges.reduce((sum, charge) => sum + charge.usage, 0), amount: tenantCharges.reduce((sum, charge) => sum + charge.amount, 0) };
+            const unitDigits = Math.max(...chargeResults.map((row) => row.digits));
             return <tr className={`${firstInUnit ? "unit-group-start" : ""} ${lastInUnit ? "unit-group-end" : ""} ${firstInTenant ? "tenant-group-start" : ""} ${lastInTenant ? "tenant-group-end" : ""}`} key={`allocation-only:${result.parent.asset_meter_id}:${result.assignment.unit_id}`}>
               {firstInTenant && <td className="tenant-cell tenant-identity" rowSpan={tenantResults.length}><span className="merged-value"><TenantNameWithRounding name={result.contract.contract?.tenant?.tenant_name ?? "空室"} contracts={tenantResults.map((row) => row.contract)} /></span></td>}
               {firstInFloor && <td className={`floor-identity ${floorEndsTenant ? "tenant-boundary" : ""}`} rowSpan={floorResults.length}><span className="merged-value">{formatFloor(unit?.floor_label)}</span></td>}
               {firstInUnit && <td className={`unit-identity ${unitEndsTenant ? "tenant-boundary" : ""}`} rowSpan={unitResults.length}><span className="merged-value">{unit?.unit_name || unit?.unit_code || "未割当"}</span></td>}
-              <td><strong className="meter-code-with-tag allocation-result-meter-code">└{result.parent.meter_label ?? result.parent.meter_code} 按分</strong></td>
+              <td><strong className="meter-code-with-tag allocation-result-meter-code">{result.source.tag && <span className="meter-tag-badge" style={{ backgroundColor: result.source.tag.color, color: readableTextColor(result.source.tag.color) }}>{result.source.tag.tag_name}</span>}└{result.parent.meter_label ?? result.parent.meter_code} 按分</strong>{allocationBreakdown(result)}</td>
               {showsInclusiveAndExclusiveAmounts && <td className="numeric unit-price-cell">{prices.inclusive == null ? "—" : formatYen(prices.inclusive)}</td>}
               <td className="numeric unit-price-cell">{formatYen(prices.exclusive)}</td>
               {showReadings && <><td className="numeric reading-value">—</td><td className="numeric reading-value">—</td></>}
               <td className="numeric meter-usage"><strong>{formatUsage(result.usage, result.digits)}</strong></td>
-              {showsUnitUsage && firstInUnit && <td className={`numeric unit-total ${unitEndsTenant ? "tenant-boundary" : ""}`} rowSpan={unitResults.length}><span className="merged-value">{formatUsage(unitCharge.usage, unitDigits)}</span></td>}
-              {showsUnitAmount && firstInUnit && <td className={`numeric unit-amount ${unitEndsTenant ? "tenant-boundary" : ""}`} rowSpan={unitResults.length}><span className="merged-value">{formatYen(unitCharge.amount)}</span></td>}
+              {showsUnitUsage && firstInChargeGroup && <td className={`numeric unit-total ${chargeGroupEndsUnit && unitEndsTenant ? "tenant-boundary" : ""}`} rowSpan={chargeResults.length}><span className="merged-value">{formatUsage(unitCharge.usage, unitDigits)}</span></td>}
+              {showsUnitAmount && firstInChargeGroup && <td className={`numeric unit-amount ${chargeGroupEndsUnit && unitEndsTenant ? "tenant-boundary" : ""}`} rowSpan={chargeResults.length}><span className="merged-value">{formatYen(unitCharge.amount)}</span></td>}
               {firstInTenant && <><td className="numeric tenant-total" rowSpan={tenantResults.length}>{formatUsage(tenantCharge.usage, result.digits)}</td>
               <td className="numeric tenant-total" rowSpan={tenantResults.length}>{formatYen(tenantCharge.amount)}</td></>}
               <td className="numeric">{result.previous == null ? "—" : formatUsage(result.previous, result.digits)}</td>
@@ -6164,6 +6441,22 @@ function CustomItemTable(props: {
                 <th className="numeric">{formatComparison(comparisonRatio(totals.meterUsage, totals.previousUsage))}</th>
                 <th className="numeric">{formatUsage(totals.previousYearUsage, aggregationTotalDigits)}</th>
                 <th className="numeric">{formatComparison(comparisonRatio(totals.meterUsage, totals.previousYearUsage))}</th>
+              </tr>
+            ))}
+            {invoiceByMeterTag && tagTotals.map((tag) => (
+              <tr className="table-total-row" key={`tag-total:${tag.tagId || "untagged"}`}>
+                <th colSpan={4}>タグ別合計：{tag.tagColor
+                  ? <span className="meter-tag-badge" style={{ backgroundColor: tag.tagColor, color: readableTextColor(tag.tagColor) }}>{tag.tagName}</span>
+                  : tag.tagName}</th>
+                {showsInclusiveAndExclusiveAmounts && <th />}
+                <th />
+                {showReadings && <><th /><th /></>}
+                <th />
+                {showsUnitUsage && <th />}
+                {showsUnitAmount && <th />}
+                <th className="numeric">{formatUsage(tag.usage, aggregationTotalDigits)}</th>
+                <th className="numeric">{formatYen(tag.amount)}</th>
+                <th colSpan={4} />
               </tr>
             ))}
           </tfoot>
@@ -6229,7 +6522,7 @@ function SurchargeWorkspace({
   const storageKey = `kanameter-surcharge-evidence:${assetId}:${billingMonth}:${surcharge.asset_meter_surcharge_id}`;
   const storedEvidence = (() => {
     try {
-      return JSON.parse(localStorage.getItem(storageKey) ?? "{}") as { periodFrom?: string; periodTo?: string; purchaseUsage?: string; purchaseInvoice?: string };
+      return JSON.parse(localStorage.getItem(storageKey) ?? "{}") as { periodFrom?: string; periodTo?: string; purchaseUsage?: string; purchaseInvoice?: string; adjustedUnitPrice?: string; carryShortfallForward?: boolean };
     } catch {
       return {};
     }
@@ -6245,9 +6538,10 @@ function SurchargeWorkspace({
   const [activeDetail, setActiveDetail] = useState<PurchaseDetail | null>(null);
   const [previewError, setPreviewError] = useState("");
   const [settingsError, setSettingsError] = useState("");
-  const [adjustedUnitPrice, setAdjustedUnitPrice] = useState("");
-  const [carryShortfallForward, setCarryShortfallForward] = useState(false);
+  const [adjustedUnitPrice, setAdjustedUnitPrice] = useState(storedEvidence.adjustedUnitPrice ?? "");
+  const [carryShortfallForward, setCarryShortfallForward] = useState(storedEvidence.carryShortfallForward ?? false);
   const [carriedShortfallExclusive, setCarriedShortfallExclusive] = useState(0);
+  const [pendingCarryoverExclusive, setPendingCarryoverExclusive] = useState(0);
   const [calculationScope, setCalculationScope] = useState<"tenant" | "unit">(surcharge.calculation_scope ?? "tenant");
   const recoveryModeStorageKey = `kanameter-surcharge-recovery-mode:${surcharge.asset_meter_surcharge_id}`;
   const [recoveryInclusiveMode, setRecoveryInclusiveMode] = useState<"from_exclusive" | "use_calculated_inclusive">(
@@ -6341,9 +6635,10 @@ function SurchargeWorkspace({
         setPurchaseInvoice(saved.manual_purchase_amount_inclusive == null ? "" : String(saved.manual_purchase_amount_inclusive));
         setPurchaseSource(saved.purchase_source);
         setPurchaseSourceDraft(saved.purchase_source);
-        setAdjustedUnitPrice(saved.adjusted_unit_price == null ? "" : String(saved.adjusted_unit_price));
-        setCarryShortfallForward(Boolean(saved.carry_shortfall_forward));
+        setAdjustedUnitPrice(saved.adjusted_unit_price == null ? (storedEvidence.adjustedUnitPrice ?? "") : String(saved.adjusted_unit_price));
+        setCarryShortfallForward(Boolean(saved.carry_shortfall_forward || storedEvidence.carryShortfallForward));
         setCarriedShortfallExclusive(Number(saved.carryover_amount_exclusive ?? 0));
+        setPendingCarryoverExclusive(Number(saved.pending_carryover_amount_exclusive ?? 0));
       })
       .catch((reason) => console.error(reason))
       .finally(() => { if (active) setEvidenceLoaded(true); });
@@ -6386,7 +6681,7 @@ function SurchargeWorkspace({
     inputs[currentIndex + 1]?.focus();
     inputs[currentIndex + 1]?.select();
   };
-  const eligibleContracts = contracts.filter((row) => isUtilityChargeContract(row, monthlyFixedCharges));
+  const eligibleContracts = contracts.filter((row) => isUtilityChargeContract(row, monthlyFixedCharges, allMeters));
   const surchargeTenantKey = (contract: ContractUnit) => contract.contract?.tenant_id ?? billingGroupKey(contract);
   const tenantOrder = new Map<string, number>();
   eligibleContracts.forEach((contract) => { const key = surchargeTenantKey(contract); if (!tenantOrder.has(key)) tenantOrder.set(key, tenantOrder.size); });
@@ -6613,8 +6908,10 @@ function SurchargeWorkspace({
       purchaseUsage,
       purchaseInvoice,
       unitPrice: effectiveTenantUnitPriceExcludingTax,
+      adjustedUnitPrice,
+      carryShortfallForward,
     }));
-  }, [periodFrom, periodTo, purchaseInvoice, purchaseUsage, storageKey, effectiveTenantUnitPriceExcludingTax]);
+  }, [periodFrom, periodTo, purchaseInvoice, purchaseUsage, storageKey, effectiveTenantUnitPriceExcludingTax, adjustedUnitPrice, carryShortfallForward]);
   useEffect(() => {
     if (!evidenceLoaded || (purchaseUsage.trim() === "" && purchaseInvoice.trim() === "") || (hotelBuilding && !hotelAllocation)
       || (purchaseSource.input_method === 'detail' && !activeDetail)) return;
@@ -6780,8 +7077,9 @@ function SurchargeWorkspace({
           <div><dt>使用量</dt><dd>{formatUsagePreservingFraction(recoveryUsage, aggregationDigits)} {unit}</dd></div>
           <div><dt>金額（税抜）</dt><dd>{formatYen(recoveryAmountExcludingTax)}</dd></div>
           <div><dt>金額（税込）</dt><dd>{formatYen(recoveryAmountIncludingTax)}</dd></div>
-          <div><dt>前月以前からの回収不足額（税抜）</dt><dd>{formatYen(carriedShortfallExclusive)}</dd></div>
+          <div><dt>前月以前から今回含める回収不足額（税抜）</dt><dd>{formatYen(carriedShortfallExclusive)}</dd></div>
         </dl>
+        {pendingCarryoverExclusive > 0 && <label className="checkbox-label surcharge-carry-checkbox"><input type="checkbox" checked={carriedShortfallExclusive > 0} onChange={(event) => setCarriedShortfallExclusive(event.target.checked ? pendingCarryoverExclusive : 0)} />未精算の回収不足額 {formatYen(pendingCarryoverExclusive)} を今月の増額分単価計算に含める</label>}
         {hotelBuilding && <><h3>＜ホテル使用分＞</h3><dl>
           <div><dt>使用量</dt><dd>{hotelAllocation ? `${formatUsage(hotelAllocation.hotelUsage, 0)} ${unit}` : "—"}</dd></div>
           <div><dt>金額（税込）</dt><dd>{hotelAllocation ? formatYen(hotelAmountIncludingTax) : "—"}</dd></div>
@@ -6875,6 +7173,7 @@ function BuildingSettingsView({
   const [draftUtilitySettings, setDraftUtilitySettings] = useState(utilitySettings);
   const [draftBuildingMeterSetting, setDraftBuildingMeterSetting] = useState(buildingMeterSetting);
   const [draftSubItems, setDraftSubItems] = useState(subItems);
+  const [editingSubItemId, setEditingSubItemId] = useState<string | null>(null);
   const [draggingSubItemId, setDraggingSubItemId] = useState<string | null>(null);
   const [draftSurcharges, setDraftSurcharges] = useState(surcharges);
   const withStandardMeterDate = (settings: MeterDateSetting[]) => settings.some((setting) => setting.date_number === 1)
@@ -6905,6 +7204,7 @@ function BuildingSettingsView({
       basic_charge_method: "fixed",
       basic_charge_fixed_amount: null,
       basic_charge_area_unit_price: null,
+      separate_invoice_lines: false,
     }], current));
   };
   const updateUtilitySetting = (category: UtilityCategory, patch: Partial<AssetUtilitySetting>) =>
@@ -6946,7 +7246,7 @@ function BuildingSettingsView({
     billing_period_pattern_id: null, price_mode: "fixed", default_unit_price: null, tax_mode: "exclusive",
     invoice_display_unit: "period_total", monthly_period_start_offset: -1,
     asset_meter_date_setting_id: null,
-    tax_rounding_mode: "none", show_unit_price_on_invoice: true, show_usage_on_invoice: true,
+    tax_rounding_mode: "none", show_unit_price_on_invoice: true, show_usage_on_invoice: true, invoice_by_meter_tag: false,
     is_monthly_fixed: false, calculation_mode: "meter",
     amount_calculation_scope: "tenant", surcharge_calculation_excluded: false,
   }]);
@@ -7027,14 +7327,24 @@ function BuildingSettingsView({
               .filter((period) => periodOrder.includes(period.pattern_name ?? ""))
               .sort((a, b) => periodOrder.indexOf(a.pattern_name ?? "") - periodOrder.indexOf(b.pattern_name ?? ""));
             return <section className={`configuration-category utility-${category}`} key={category}>
-              <header className="configuration-category-header"><strong>{labels[category]}</strong><label>請求タイミング<select value={utilitySetting.billing_frequency} onChange={(event) => updateUtilitySetting(category, { billing_frequency: event.target.value as AssetUtilitySetting["billing_frequency"] })}><option value="monthly">毎月</option><option value="odd">奇数月</option><option value="even">偶数月</option></select></label><label>使用量の単位<input value={setting.usage_unit} onChange={(event) => updateCategory(category, { usage_unit: event.target.value })} /></label><label className="checkbox-label"><input type="checkbox" checked={setting.is_basic_billable} onChange={(event) => updateBasicBillable(category, event.target.checked)} />基本料を請求する</label>{setting.is_basic_billable && <><label className="basic-charge-setting">算定方法<select value={setting.basic_charge_method} onChange={(event) => updateCategory(category, { basic_charge_method: event.target.value as MeterCategorySetting["basic_charge_method"] })}><option value="fixed">定額</option><option value="sqm">㎡ × 単価</option><option value="tsubo">坪数 × 単価</option></select></label>{setting.basic_charge_method !== "fixed" && <label className="basic-charge-setting">面積単価<input type="number" min="0" step="0.01" value={setting.basic_charge_area_unit_price ?? ""} placeholder="未設定" onChange={(event) => updateCategory(category, { basic_charge_area_unit_price: event.target.value === "" ? null : Number(event.target.value) })} /><span>{setting.basic_charge_method === "sqm" ? "円/㎡" : "円/坪"}</span></label>}</>}<label className="price-setting-label price-setting-separator">既定単価設定<select value={utilitySetting.price_scope} onChange={(event) => updateUtilitySetting(category, { price_scope: event.target.value as AssetUtilitySetting["price_scope"] })}><option value="category">共通して設定</option><option value="line_item">小分類ごとに設定</option></select></label>{usesSharedPrice && <><label className="price-setting-label">共通単価<input type="number" min="0" step="0.0001" value={utilitySetting.default_unit_price ?? ""} onChange={(event) => updateUtilitySetting(category, { default_unit_price: event.target.value === "" ? null : Number(event.target.value) })} /></label><label className="price-setting-label">共通単価の税区分<select value={utilitySetting.default_tax_mode} onChange={(event) => updateUtilitySetting(category, { default_tax_mode: event.target.value as TaxMode })}><option value="exclusive">税抜</option><option value="inclusive">税込</option></select></label></>}<label className="checkbox-label"><input type="checkbox" checked={utilitySetting.show_in_rent_roll} onChange={(event) => updateUtilitySetting(category, { show_in_rent_roll: event.target.checked })} />単価をレントロールに表示</label><button type="button" className="text-button" onClick={() => addSubItem(category)}>小分類を追加</button></header>
-              <div className="table-wrap"><ResizableTable className="configuration-table resizable-configuration-table" storageKey={`building-settings:${assetId}:meter-configuration-v2`} storageUserId={columnStorageUserId} columnGroups={["drag", "subitem", "line-item", "monthly-fixed", "amount-scope", "surcharge-exclusion", "price-mode", "default-price", "invoice-price", "invoice-usage", "tax-mode", "billing-period", "invoice-display-unit", "meter-date", "actions"]}><thead><tr><ColumnHeader rowSpan={2} columnGroup="drag" /><ColumnHeader rowSpan={2} columnGroup="subitem">小分類</ColumnHeader><ColumnHeader rowSpan={2} columnGroup="line-item">請求明細の項目</ColumnHeader><ColumnHeader rowSpan={2} columnGroup="monthly-fixed">計算方法</ColumnHeader><ColumnHeader rowSpan={2} columnGroup="amount-scope">金額の計算単位</ColumnHeader><ColumnHeader rowSpan={2} columnGroup="surcharge-exclusion">増額分計算対象外</ColumnHeader><ColumnHeader colSpan={6} className="configuration-default-group">既定</ColumnHeader><ColumnHeader rowSpan={2} columnGroup="invoice-display-unit">請求書表示単位</ColumnHeader><ColumnHeader rowSpan={2} columnGroup="meter-date">適用する検針日</ColumnHeader><ColumnHeader rowSpan={2} columnGroup="actions" /></tr><tr><ColumnHeader columnGroup="price-mode">単価計算方法</ColumnHeader><ColumnHeader columnGroup="default-price">単価</ColumnHeader><ColumnHeader columnGroup="invoice-price">請求書単価表示</ColumnHeader><ColumnHeader columnGroup="invoice-usage">請求書使用量表示</ColumnHeader><ColumnHeader columnGroup="tax-mode">税区分</ColumnHeader><ColumnHeader columnGroup="billing-period">請求期間</ColumnHeader></tr></thead><tbody>
-                {items.map((item) => <tr key={item.asset_meter_sub_item_id} className={draggingSubItemId === item.asset_meter_sub_item_id ? "is-dragging" : ""} onDragOver={(event) => event.preventDefault()} onDrop={() => { moveSubItem(item.asset_meter_sub_item_id); setDraggingSubItemId(null); }}>
+              <header className="configuration-category-header"><strong>{labels[category]}</strong><label>請求タイミング<select value={utilitySetting.billing_frequency} onChange={(event) => updateUtilitySetting(category, { billing_frequency: event.target.value as AssetUtilitySetting["billing_frequency"] })}><option value="monthly">毎月</option><option value="odd">奇数月</option><option value="even">偶数月</option></select></label><label>使用量の単位<input value={setting.usage_unit} onChange={(event) => updateCategory(category, { usage_unit: event.target.value })} /></label><label className="checkbox-label"><input type="checkbox" checked={setting.is_basic_billable} onChange={(event) => updateBasicBillable(category, event.target.checked)} />基本料を請求する</label>{setting.is_basic_billable && <><label className="basic-charge-setting">算定方法<select value={setting.basic_charge_method} onChange={(event) => updateCategory(category, { basic_charge_method: event.target.value as MeterCategorySetting["basic_charge_method"] })}><option value="fixed">定額</option><option value="sqm">㎡ × 単価</option><option value="tsubo">坪数 × 単価</option></select></label>{setting.basic_charge_method !== "fixed" && <label className="basic-charge-setting">面積単価<input type="number" min="0" step="0.01" value={setting.basic_charge_area_unit_price ?? ""} placeholder="未設定" onChange={(event) => updateCategory(category, { basic_charge_area_unit_price: event.target.value === "" ? null : Number(event.target.value) })} /><span>{setting.basic_charge_method === "sqm" ? "円/㎡" : "円/坪"}</span></label>}</>}<label className="price-setting-label price-setting-separator">既定単価設定<select value={utilitySetting.price_scope} onChange={(event) => updateUtilitySetting(category, { price_scope: event.target.value as AssetUtilitySetting["price_scope"] })}><option value="category">共通して設定</option><option value="line_item">小分類ごとに設定</option></select></label>{usesSharedPrice && <><label className="price-setting-label">共通単価<input type="number" min="0" step="0.0001" value={utilitySetting.default_unit_price ?? ""} onChange={(event) => updateUtilitySetting(category, { default_unit_price: event.target.value === "" ? null : Number(event.target.value) })} /></label><label className="price-setting-label">共通単価の税区分<select value={utilitySetting.default_tax_mode} onChange={(event) => updateUtilitySetting(category, { default_tax_mode: event.target.value as TaxMode })}><option value="exclusive">税抜</option><option value="inclusive">税込</option></select></label></>}<label className="checkbox-label"><input type="checkbox" checked={utilitySetting.show_in_rent_roll} onChange={(event) => updateUtilitySetting(category, { show_in_rent_roll: event.target.checked })} />単価をレントロールに表示</label><label className="checkbox-label"><input type="checkbox" checked={setting.separate_invoice_lines} onChange={(event) => updateCategory(category, { separate_invoice_lines: event.target.checked })} />同じ請求明細項目を別行で表示</label></header>
+              <div className="sub-item-panel"><div className="sub-item-panel-heading"><h3>小分類</h3><button type="button" className="secondary compact" onClick={() => addSubItem(category)}>小分類を追加</button></div><div className="compact-sub-item-columns" aria-hidden="true"><span>小分類名</span><span>請求明細項目</span><span>計算方法</span><span>操作</span></div><div className="compact-sub-item-list">
+                {items.map((item) => <div className="compact-sub-item-row" key={item.asset_meter_sub_item_id}>
+                  <strong>{item.sub_item_name}</strong>
+                  <span>{categoryLineItems.find((line) => line.asset_billing_line_item_id === item.asset_billing_line_item_id)?.display_name ?? categoryLineItems.find((line) => line.asset_billing_line_item_id === item.asset_billing_line_item_id)?.line_item_name ?? "請求明細未設定"}</span>
+                  <span>{item.sub_item_kind === "basic" ? "基本料" : item.calculation_mode === "meter" ? "検針データから計算" : item.calculation_mode === "fixed" ? "毎月定額" : item.calculation_mode === "annual_fixed" ? "毎年定額" : "請求額から計算"}</span>
+                  <button type="button" className="secondary compact" onClick={() => setEditingSubItemId(item.asset_meter_sub_item_id)}>詳細を編集</button>
+                </div>)}
+                {categorySurcharges.filter((item) => item.is_billable).map((item) => <div className="compact-sub-item-row" key={item.asset_meter_surcharge_id}><strong>{item.surcharge_name}</strong><span>{categoryLineItems.find((line) => line.asset_billing_line_item_id === item.asset_billing_line_item_id)?.line_item_name ?? "請求明細未設定"}</span><span>増額分</span><button type="button" className="secondary compact" onClick={() => setEditingSubItemId(`surcharge:${category}`)}>詳細を編集</button></div>)}
+              </div></div>
+              {editingSubItemId && (items.some((item) => item.asset_meter_sub_item_id === editingSubItemId) || editingSubItemId === `surcharge:${category}`) && <div className="rollover-modal-backdrop" role="presentation" onMouseDown={() => setEditingSubItemId(null)}><section className="rollover-modal sub-item-settings-modal" role="dialog" aria-modal="true" aria-label="小分類の詳細設定" onMouseDown={(event) => event.stopPropagation()}><header><div><span>検針設定</span><h2>{editingSubItemId.startsWith("surcharge:") ? "増額分" : items.find((item) => item.asset_meter_sub_item_id === editingSubItemId)?.sub_item_name}の詳細設定</h2></div><button type="button" className="rollover-modal-close" aria-label="閉じる" onClick={() => setEditingSubItemId(null)}>×</button></header><p>変更後は、画面上部の「設定を保存」で確定してください。</p><div className="table-wrap"><table className="configuration-table sub-item-detail-table"><tbody>
+                {items.filter((item) => item.asset_meter_sub_item_id === editingSubItemId).map((item) => <tr key={item.asset_meter_sub_item_id} className={draggingSubItemId === item.asset_meter_sub_item_id ? "is-dragging" : ""} onDragOver={(event) => event.preventDefault()} onDrop={() => { moveSubItem(item.asset_meter_sub_item_id); setDraggingSubItemId(null); }}>
                   <td className="sub-item-drag-cell"><span className="drag-handle" draggable title="ドラッグして並べ替え" aria-label={`${item.sub_item_name}を並べ替え`} onDragStart={() => setDraggingSubItemId(item.asset_meter_sub_item_id)} onDragEnd={() => setDraggingSubItemId(null)}>⠿</span></td>
                   <td>{item.sub_item_kind === "basic"
                     ? <strong>{item.sub_item_name}</strong>
                     : <input value={item.sub_item_name} placeholder="新しい小分類" onChange={(event) => updateSubItem(item.asset_meter_sub_item_id, { sub_item_name: event.target.value })} />}</td>
                   <td className="align-left"><select value={item.asset_billing_line_item_id ?? ""} onChange={(event) => updateSubItem(item.asset_meter_sub_item_id, { asset_billing_line_item_id: event.target.value || null })}><option value="">未設定</option>{categoryLineItems.map((line) => <option key={line.asset_billing_line_item_id} value={line.asset_billing_line_item_id}>{line.line_item_name}</option>)}</select></td>
+                  <td><input type="checkbox" aria-label={`${item.sub_item_name}をタグ別に計算・表示する`} checked={item.invoice_by_meter_tag} disabled={item.sub_item_kind === "basic" || item.is_monthly_fixed} onChange={(event) => updateSubItem(item.asset_meter_sub_item_id, { invoice_by_meter_tag: event.target.checked })} /></td>
                   <td>{item.sub_item_kind === "basic" ? "—" : <select value={item.calculation_mode} onChange={(event) => { const mode = event.target.value as MeterSubItem["calculation_mode"]; const annualDefault = periodPatterns.find((period) => period.pattern_name === "当月から1年分")?.billing_period_pattern_id ?? null; updateSubItem(item.asset_meter_sub_item_id, { calculation_mode: mode, is_monthly_fixed: mode !== "meter", ...(mode === "fixed" || mode === "annual_fixed" ? { tax_mode: "exclusive" as TaxMode } : {}), ...(mode === "annual_fixed" ? { billing_period_pattern_id: annualDefault } : {}) }); }}><option value="meter">検針データから計算</option><option value="fixed">毎月定額</option><option value="annual_fixed">毎年定額</option><option value="allocated_amount">請求額から計算</option></select>}</td>
                   <td>{item.sub_item_kind === "basic" || item.is_monthly_fixed ? "—" : <select value={item.amount_calculation_scope} onChange={(event) => updateSubItem(item.asset_meter_sub_item_id, { amount_calculation_scope: event.target.value as MeterSubItem["amount_calculation_scope"] })}><option value="meter">メーターごと</option><option value="unit">区画ごと</option><option value="tenant">テナントごと</option></select>}</td>
                   <td>{category === "electric" ? <input type="checkbox" aria-label={`${item.sub_item_name}を増額分計算対象外にする`} checked={item.surcharge_calculation_excluded} onChange={(event) => updateSubItem(item.asset_meter_sub_item_id, { surcharge_calculation_excluded: event.target.checked })} /> : "—"}</td>
@@ -7048,8 +7358,8 @@ function BuildingSettingsView({
                   <td><select value={item.asset_meter_date_setting_id ?? ""} disabled={!draftMeterDateSettings.some((setting) => setting.date_number >= 2)} onChange={(event) => updateSubItem(item.asset_meter_sub_item_id, { asset_meter_date_setting_id: event.target.value || null })}><option value="">1. {draftMeterDateSettings.find((setting) => setting.date_number === 1)?.setting_name || "標準"}</option>{draftMeterDateSettings.filter((setting) => setting.date_number >= 2).map((dateSetting) => <option key={dateSetting.asset_meter_date_setting_id} value={dateSetting.asset_meter_date_setting_id}>{dateSetting.date_number}. {dateSetting.setting_name || "名称未設定"}</option>)}</select></td>
                   <td>{item.sub_item_kind === "custom" && <button type="button" className="danger-link" onClick={() => window.confirm(`「${item.sub_item_name}」を削除しますか？`) && setDraftSubItems((current) => current.filter((row) => row.asset_meter_sub_item_id !== item.asset_meter_sub_item_id))}>削除</button>}</td>
                 </tr>)}
-                {categorySurcharges.filter((item) => item.is_billable && surchargeLineItems.length > 0).map((item) => <tr key={item.asset_meter_surcharge_id} className="surcharge-setting-row"><td /><td><strong>{item.surcharge_name}</strong></td><td className="align-left"><select value={item.asset_billing_line_item_id ?? ""} onChange={(event) => updateSurcharge(item.asset_meter_surcharge_id, { asset_billing_line_item_id: event.target.value || null })}><option value="">未設定</option>{surchargeLineItems.map((line) => <option key={line.asset_billing_line_item_id} value={line.asset_billing_line_item_id}>{line.line_item_name}</option>)}</select></td><td colSpan={8}>—</td><td className="align-left"><select value={item.billing_period_pattern_id ?? ""} onChange={(event) => updateSurcharge(item.asset_meter_surcharge_id, { billing_period_pattern_id: event.target.value || null })}><option value="">未設定</option>{periodOptions.map((period) => <option key={period.billing_period_pattern_id} value={period.billing_period_pattern_id}>{period.pattern_name}</option>)}</select></td><td>—</td><td><select value={item.asset_meter_date_setting_id ?? ""} disabled={!draftMeterDateSettings.some((setting) => setting.date_number >= 2)} onChange={(event) => updateSurcharge(item.asset_meter_surcharge_id, { asset_meter_date_setting_id: event.target.value || null })}><option value="">1. {draftMeterDateSettings.find((setting) => setting.date_number === 1)?.setting_name || "標準"}</option>{draftMeterDateSettings.filter((setting) => setting.date_number >= 2).map((dateSetting) => <option key={dateSetting.asset_meter_date_setting_id} value={dateSetting.asset_meter_date_setting_id}>{dateSetting.date_number}. {dateSetting.setting_name}</option>)}</select></td><td /></tr>)}
-              </tbody></ResizableTable></div>
+                {categorySurcharges.filter((item) => editingSubItemId === `surcharge:${category}` && item.is_billable && surchargeLineItems.length > 0).map((item) => <tr key={item.asset_meter_surcharge_id} className="surcharge-setting-row"><td /><td><strong>{item.surcharge_name}</strong></td><td className="align-left"><select value={item.asset_billing_line_item_id ?? ""} onChange={(event) => updateSurcharge(item.asset_meter_surcharge_id, { asset_billing_line_item_id: event.target.value || null })}><option value="">未設定</option>{surchargeLineItems.map((line) => <option key={line.asset_billing_line_item_id} value={line.asset_billing_line_item_id}>{line.line_item_name}</option>)}</select></td><td colSpan={9}>—</td><td className="align-left"><select value={item.billing_period_pattern_id ?? ""} onChange={(event) => updateSurcharge(item.asset_meter_surcharge_id, { billing_period_pattern_id: event.target.value || null })}><option value="">未設定</option>{periodOptions.map((period) => <option key={period.billing_period_pattern_id} value={period.billing_period_pattern_id}>{period.pattern_name}</option>)}</select></td><td>—</td><td><select value={item.asset_meter_date_setting_id ?? ""} disabled={!draftMeterDateSettings.some((setting) => setting.date_number >= 2)} onChange={(event) => updateSurcharge(item.asset_meter_surcharge_id, { asset_meter_date_setting_id: event.target.value || null })}><option value="">1. {draftMeterDateSettings.find((setting) => setting.date_number === 1)?.setting_name || "標準"}</option>{draftMeterDateSettings.filter((setting) => setting.date_number >= 2).map((dateSetting) => <option key={dateSetting.asset_meter_date_setting_id} value={dateSetting.asset_meter_date_setting_id}>{dateSetting.date_number}. {dateSetting.setting_name}</option>)}</select></td><td /></tr>)}
+              </tbody></table></div><footer><button type="button" className="primary compact" disabled={saving} onClick={() => void save().then(() => setEditingSubItemId(null))}>{saving ? "保存中…" : "保存"}</button></footer></section></div>}
             </section>;
           })}
         </div>
@@ -7232,12 +7542,6 @@ function formatYen(value: number | null | undefined) {
   return value == null
     ? "未設定"
     : `${Number(value).toLocaleString("ja-JP")} 円`;
-}
-
-function roundUtilityAmount(
-  value: number,
-) {
-  return Math.ceil(value);
 }
 
 function exclusiveUnitPriceFromInclusive(

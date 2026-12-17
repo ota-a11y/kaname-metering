@@ -23,6 +23,7 @@ import type {
 import { latestUnitPriceAdjustments, type UnitPriceAdjustment } from "./unitPriceAdjustment";
 import { exchangeUsage } from "./meterLifecycle";
 import { loadPurchaseDetail, loadPurchaseSource } from "./surchargePurchaseSource";
+import { orderTenants, type SavedTenantOrder, type TenantOrderUnit } from "./tenantOrder";
 
 export async function loadUtilityTariff(
   client: SupabaseClient,
@@ -145,17 +146,26 @@ export async function saveMeterTag(
   fail("メーターのタグを保存できませんでした", error);
 }
 
+export async function saveMeterTagBillingLineItemUse(client: SupabaseClient, meterId: string, enabled: boolean) {
+  const { error } = await client.from("asset_meter").update({ use_tag_billing_line_item: enabled }).eq("asset_meter_id", meterId);
+  fail("タグの請求明細項目設定を保存できませんでした", error);
+}
+
 export async function createMeterTag(
   client: SupabaseClient,
   assetId: string,
+  subItemId: string,
   tagName: string,
   color: string,
+  lineItemId: string | null = null,
 ): Promise<MeterTag> {
   const { data, error } = await client.from("asset_meter_tag").insert({
     asset_id: assetId,
+    asset_meter_sub_item_id: subItemId,
     tag_name: tagName.trim(),
     color,
-  }).select("asset_meter_tag_id, asset_id, tag_name, color, created_at").single();
+    asset_billing_line_item_id: lineItemId,
+  }).select("asset_meter_tag_id, asset_id, asset_meter_sub_item_id, tag_name, color, asset_billing_line_item_id, created_at").single();
   fail("新しいメータータグを追加できませんでした", error);
   return data as MeterTag;
 }
@@ -165,11 +175,13 @@ export async function updateMeterTag(
   tagId: string,
   tagName: string,
   color: string,
+  lineItemId: string | null = null,
 ): Promise<MeterTag> {
   const { data, error } = await client.from("asset_meter_tag").update({
     tag_name: tagName.trim(),
     color,
-  }).eq("asset_meter_tag_id", tagId).select("asset_meter_tag_id, asset_id, tag_name, color, created_at").single();
+    asset_billing_line_item_id: lineItemId,
+  }).eq("asset_meter_tag_id", tagId).select("asset_meter_tag_id, asset_id, asset_meter_sub_item_id, tag_name, color, asset_billing_line_item_id, created_at").single();
   fail("タグを更新できませんでした", error);
   return data as MeterTag;
 }
@@ -381,7 +393,7 @@ export async function loadContractUnits(
   assetId: string,
   billingMonth: string,
 ): Promise<ContractUnit[]> {
-  const [contracts, billingUnits, order, initialMeterBilling, terminationBilling] = await Promise.all([
+  const [contracts, billingUnits, order, rentRoll, initialMeterBilling, terminationBilling] = await Promise.all([
     client
       .from("lease_contract_unit")
       .select(
@@ -398,6 +410,7 @@ export async function loadContractUnits(
       .from("asset_billing_tenant_order")
       .select("tenant_id, sort_order")
       .eq("asset_id", assetId),
+    client.rpc("rent_roll_list_with_terms_at_date", { p_property_id: assetId, p_as_of_date: `${billingMonth.slice(0, 7)}-01` }),
     client
       .from("meter_reading_contract")
       .select("meter_reading_contract_id, tenant_id, row_no, invoice_number, split_label, split_items, surcharge_excluded, electric_billable, water_billable, gas_billable, electric_sum_mode, water_sum_mode, gas_sum_mode, units:meter_reading_contract_unit(unit_id), billingUnits:meter_reading_contract_billing_unit(lease_contract_billing_unit_id), items:meter_reading_contract_item(asset_meter_sub_item_id, is_billable, fixed_amount)")
@@ -417,14 +430,16 @@ export async function loadContractUnits(
   fail("契約ごとの公共料金設定を読み込めませんでした", contracts.error);
   fail("請求区画ごとの公共料金設定を読み込めませんでした", billingUnits.error);
   fail("テナントの並び順を読み込めませんでした", order.error);
+  fail("KANAMEのテナント並び順を読み込めませんでした", rentRoll.error);
   fail("テナントの請求設定を読み込めませんでした", meterBilling.error);
   fail("退去後費用の設定を読み込めませんでした", terminationBilling.error);
   const settlementUnitIds = new Set((terminationBilling.data ?? [])
     .filter((row) => row.billing_method === "deposit_settlement" && row.settlement_start_month && String(row.settlement_start_month).slice(0, 7) <= billingMonth)
     .map((row) => row.lease_contract_unit_id));
-  const rank = new Map(
-    (order.data ?? []).map((row) => [row.tenant_id, row.sort_order]),
-  );
+  const rank = new Map(orderTenants(
+    (rentRoll.data ?? []) as TenantOrderUnit[],
+    (order.data ?? []) as SavedTenantOrder[],
+  ).map((tenantId, index) => [tenantId, index]));
   type BillingPhysicalUnit = { unit_id: string; unit_code: string; unit_name: string | null; floor_label: string | null };
   type BillingMemberUnit = { lease_contract_unit_id: string; lease_start_date: string | null; lease_end_date: string | null; unit: BillingPhysicalUnit | BillingPhysicalUnit[] };
   const asArray = <T>(value: T | T[] | null | undefined): T[] => value == null ? [] : Array.isArray(value) ? value : [value];
@@ -566,7 +581,7 @@ export async function loadMeterReadings(
     client
       .from("asset_meter")
       .select(
-        `asset_meter_id, surcharge_exclusion_mode, use_reading_input, parent_asset_meter_id, childMeters:asset_meter_child_meter!parent_asset_meter_id(child_asset_meter_id), is_rate_source, sort_order, meter_code, meter_label, reading_decimal_digits, usage_input_decimal_digits, billing_adjustment_enabled, billing_adjustment_method, billing_adjustment_percent, billing_adjustment_numerator, billing_adjustment_denominator, billing_adjustment_note, billing_adjustment_order, billing_adjustment_rounding_digits, billing_adjustment_rounding_mode, allocation_rounding_digits, allocation_rounding_mode, tag:asset_meter_tag(asset_meter_tag_id, asset_id, tag_name, color), subItem:asset_meter_sub_item!inner(asset_meter_sub_item_id, category, sub_item_name, input_mode, input_decimal_digits, aggregation_decimal_digits, usage_rounding_mode, invoice_display_unit, monthly_period_start_offset), assignments:asset_meter_unit_assignment!asset_meter_unit_assignment_asset_meter_id_fkey(asset_meter_unit_assignment_id, unit_id, tenant_id, tenant:tenant_master(tenant_name), lease_contract_billing_unit_id, effective_from, effective_to, allocation_method, allocation_weight, area_sqm_snapshot, allocation_source_meter_id, unit:unit_master(unit_id, unit_code, unit_name, floor_label, rentable_area_sqm), billingUnit:lease_contract_billing_unit(billing_unit_name, members:lease_contract_billing_unit_member(contractUnit:lease_contract_unit(unit:unit_master(floor_label)))))`,
+        `asset_meter_id, surcharge_exclusion_mode, use_reading_input, use_tag_billing_line_item, parent_asset_meter_id, childMeters:asset_meter_child_meter!parent_asset_meter_id(child_asset_meter_id), is_rate_source, sort_order, meter_code, meter_label, reading_decimal_digits, usage_input_decimal_digits, billing_adjustment_enabled, billing_adjustment_method, billing_adjustment_percent, billing_adjustment_numerator, billing_adjustment_denominator, billing_adjustment_note, billing_adjustment_order, billing_adjustment_rounding_digits, billing_adjustment_rounding_mode, allocation_rounding_digits, allocation_rounding_mode, tag:asset_meter_tag(asset_meter_tag_id, asset_id, asset_meter_sub_item_id, tag_name, color, asset_billing_line_item_id), subItem:asset_meter_sub_item!inner(asset_meter_sub_item_id, category, sub_item_name, input_mode, input_decimal_digits, aggregation_decimal_digits, usage_rounding_mode, invoice_display_unit, monthly_period_start_offset), assignments:asset_meter_unit_assignment!asset_meter_unit_assignment_asset_meter_id_fkey(asset_meter_unit_assignment_id, unit_id, tenant_id, tenant:tenant_master(tenant_name), lease_contract_billing_unit_id, effective_from, effective_to, allocation_method, allocation_weight, area_sqm_snapshot, allocation_source_meter_id, use_tag_billing_line_item, unit:unit_master(unit_id, unit_code, unit_name, floor_label, rentable_area_sqm), billingUnit:lease_contract_billing_unit(billing_unit_name, members:lease_contract_billing_unit_member(contractUnit:lease_contract_unit(unit:unit_master(floor_label)))))`,
       )
       .eq("asset_id", assetId)
       .eq("is_active", true)
@@ -751,7 +766,7 @@ export async function loadMeterManagement(
     client
       .from("asset_meter")
       .select(
-        `asset_meter_id, surcharge_exclusion_mode, use_reading_input, parent_asset_meter_id, childMeters:asset_meter_child_meter!parent_asset_meter_id(child_asset_meter_id), is_rate_source, sort_order, meter_code, meter_label, reading_decimal_digits, usage_input_decimal_digits, billing_adjustment_enabled, billing_adjustment_method, billing_adjustment_percent, billing_adjustment_numerator, billing_adjustment_denominator, billing_adjustment_note, billing_adjustment_order, billing_adjustment_rounding_digits, billing_adjustment_rounding_mode, allocation_rounding_digits, allocation_rounding_mode, tag:asset_meter_tag(asset_meter_tag_id, asset_id, tag_name, color), subItem:asset_meter_sub_item!inner(asset_meter_sub_item_id, category, sub_item_name, input_mode, input_decimal_digits, aggregation_decimal_digits, usage_rounding_mode), assignments:asset_meter_unit_assignment!asset_meter_unit_assignment_asset_meter_id_fkey(asset_meter_unit_assignment_id, unit_id, tenant_id, tenant:tenant_master(tenant_name), lease_contract_billing_unit_id, effective_from, effective_to, allocation_method, allocation_weight, area_sqm_snapshot, allocation_source_meter_id, unit:unit_master(unit_id, unit_code, unit_name, floor_label, rentable_area_sqm), billingUnit:lease_contract_billing_unit(billing_unit_name, members:lease_contract_billing_unit_member(contractUnit:lease_contract_unit(unit:unit_master(floor_label)))))`,
+        `asset_meter_id, surcharge_exclusion_mode, use_reading_input, use_tag_billing_line_item, parent_asset_meter_id, childMeters:asset_meter_child_meter!parent_asset_meter_id(child_asset_meter_id), is_rate_source, sort_order, meter_code, meter_label, reading_decimal_digits, usage_input_decimal_digits, billing_adjustment_enabled, billing_adjustment_method, billing_adjustment_percent, billing_adjustment_numerator, billing_adjustment_denominator, billing_adjustment_note, billing_adjustment_order, billing_adjustment_rounding_digits, billing_adjustment_rounding_mode, allocation_rounding_digits, allocation_rounding_mode, tag:asset_meter_tag(asset_meter_tag_id, asset_id, asset_meter_sub_item_id, tag_name, color, asset_billing_line_item_id), subItem:asset_meter_sub_item!inner(asset_meter_sub_item_id, category, sub_item_name, input_mode, input_decimal_digits, aggregation_decimal_digits, usage_rounding_mode), assignments:asset_meter_unit_assignment!asset_meter_unit_assignment_asset_meter_id_fkey(asset_meter_unit_assignment_id, unit_id, tenant_id, tenant:tenant_master(tenant_name), lease_contract_billing_unit_id, effective_from, effective_to, allocation_method, allocation_weight, area_sqm_snapshot, allocation_source_meter_id, use_tag_billing_line_item, unit:unit_master(unit_id, unit_code, unit_name, floor_label, rentable_area_sqm), billingUnit:lease_contract_billing_unit(billing_unit_name, members:lease_contract_billing_unit_member(contractUnit:lease_contract_unit(unit:unit_master(floor_label)))))`,
       )
       .eq("asset_id", assetId)
       .eq("is_active", true)
@@ -765,7 +780,7 @@ export async function loadMeterManagement(
       .order("floor_label")
       .order("unit_code"),
     client.from("lease_contract_billing_unit").select("lease_contract_billing_unit_id, billing_unit_name, sort_order, contract:lease_contract!inner(tenant:tenant_master(tenant_name)), members:lease_contract_billing_unit_member!inner(contractUnit:lease_contract_unit!inner(unit_id, unit:unit_master!inner(unit_id, unit_code, unit_name, floor_label, rentable_area_sqm, property_id)))").eq("members.contractUnit.unit.property_id", assetId).order("sort_order"),
-    client.from("asset_meter_tag").select("asset_meter_tag_id, asset_id, tag_name, color, created_at").eq("asset_id", assetId).order("created_at").order("asset_meter_tag_id"),
+    client.from("asset_meter_tag").select("asset_meter_tag_id, asset_id, asset_meter_sub_item_id, tag_name, color, asset_billing_line_item_id, created_at").eq("asset_id", assetId).order("created_at").order("asset_meter_tag_id"),
     client.from("asset_meter_unit_assignment").select("allocation_source_meter_id").not("allocation_source_meter_id", "is", null),
     client.from("asset_meter_allocation_common_source").select("asset_meter_id, source_asset_meter_id"),
     client.from("asset_meter_special_calculation").select("id,name,amount_mode,output_asset_meter_id").eq("asset_id", assetId),
@@ -988,13 +1003,13 @@ export async function assignMeterUnits(
   client: SupabaseClient,
   meterId: string,
   method: "area" | "ratio" | "meter_usage",
-  allocations: Array<{ unitId: string; weight: number; sourceMeterId?: string | null; sourceMeterName?: string | null; sourceMeterLabel?: string | null; sourceMeterTagId?: string | null }>,
+  allocations: Array<{ unitId: string; weight: number; sourceMeterId?: string | null; sourceMeterName?: string | null; sourceMeterLabel?: string | null; sourceMeterTagId?: string | null; useTagBillingLineItem?: boolean }>,
   effectiveFrom: string,
 ) {
   const { error } = await client.rpc("assign_kanameter_meter_units_with_sources_from", {
     p_asset_meter_id: meterId,
     p_method: method,
-    p_allocations: allocations.map((row) => ({ unit_id: billingUnitIdOf(row.unitId) || row.unitId === "__common__" ? null : row.unitId, billing_unit_id: billingUnitIdOf(row.unitId), common_area: row.unitId === "__common__", weight: row.weight, source_meter_id: row.sourceMeterId ?? null, source_meter_name: row.sourceMeterName?.trim() || null, source_meter_label: row.sourceMeterLabel?.trim() || null, source_meter_tag_id: row.sourceMeterTagId ?? null })),
+    p_allocations: allocations.map((row) => ({ unit_id: billingUnitIdOf(row.unitId) || row.unitId === "__common__" ? null : row.unitId, billing_unit_id: billingUnitIdOf(row.unitId), common_area: row.unitId === "__common__", weight: row.weight, source_meter_id: row.sourceMeterId ?? null, source_meter_name: row.sourceMeterName?.trim() || null, source_meter_label: row.sourceMeterLabel?.trim() || null, source_meter_tag_id: row.sourceMeterTagId ?? null, use_tag_billing_line_item: Boolean(row.useTagBillingLineItem) })),
     p_effective_from: effectiveFrom,
   });
   fail("複数区画の按分設定を保存できませんでした", error);
@@ -1312,16 +1327,16 @@ export async function loadSurchargeEvidence(
     .eq("asset_meter_surcharge_id", surchargeId)
     .maybeSingle(), client
       .from("meter_reading_month_surcharge")
-      .select("carry_shortfall_forward, shortfall_amount_exclusive")
+      .select("carry_shortfall_forward, shortfall_amount_exclusive, carried_shortfall_exclusive")
       .eq("asset_id", assetId)
       .eq("asset_meter_surcharge_id", surchargeId)
       .lt("billing_month", currentMonth)
-      .order("billing_month", { ascending: false })
-      .limit(1)
-      .maybeSingle()]);
+      .order("billing_month", { ascending: true })]);
   fail("増額分の仕入データを読み込めませんでした", error);
   fail("前月の回収不足額を読み込めませんでした", previous.error);
-  const previousCarryover = previous.data?.carry_shortfall_forward ? Number(previous.data.shortfall_amount_exclusive ?? 0) : 0;
+  const previousCarryover = Math.max(0, (previous.data ?? []).reduce((sum, row) =>
+    sum + (row.carry_shortfall_forward ? Number(row.shortfall_amount_exclusive ?? 0) : 0)
+      - Number(row.carried_shortfall_exclusive ?? 0), 0));
   const source = await loadPurchaseSource(client, surchargeId);
   const reference = source.input_method === 'detail' ? await loadPurchaseDetail(client, assetId, billingMonth, source) : null;
   return {
@@ -1338,10 +1353,9 @@ export async function loadSurchargeEvidence(
       purchase_usage: reference.purchase_usage,
       purchase_amount_inclusive: reference.purchase_amount_inclusive,
     } : {}),
-    carryover_amount_exclusive: Number(data?.carried_shortfall_exclusive ?? 0) > 0
-      ? Number(data?.carried_shortfall_exclusive)
-      : previousCarryover,
-  } as { unit_price: number | null; purchase_period_start: string | null; purchase_period_end: string | null; purchase_usage: number | null; purchase_amount_inclusive: number | null; adjusted_unit_price: number | null; carry_shortfall_forward: boolean; shortfall_amount_exclusive: number; carried_shortfall_exclusive: number; carryover_amount_exclusive: number; manual_purchase_period_start: string | null; manual_purchase_period_end: string | null; manual_purchase_usage: number | null; manual_purchase_amount_inclusive: number | null; purchase_reference_found: boolean; purchase_source: Awaited<ReturnType<typeof loadPurchaseSource>> };
+    carryover_amount_exclusive: Number(data?.carried_shortfall_exclusive ?? 0),
+    pending_carryover_amount_exclusive: previousCarryover,
+  } as { unit_price: number | null; purchase_period_start: string | null; purchase_period_end: string | null; purchase_usage: number | null; purchase_amount_inclusive: number | null; adjusted_unit_price: number | null; carry_shortfall_forward: boolean; shortfall_amount_exclusive: number; carried_shortfall_exclusive: number; carryover_amount_exclusive: number; pending_carryover_amount_exclusive: number; manual_purchase_period_start: string | null; manual_purchase_period_end: string | null; manual_purchase_usage: number | null; manual_purchase_amount_inclusive: number | null; purchase_reference_found: boolean; purchase_source: Awaited<ReturnType<typeof loadPurchaseSource>> };
 }
 
 export async function saveSurchargeEvidence(
@@ -1405,9 +1419,9 @@ export async function loadMeteringConfiguration(
   periodPatterns: BillingPeriodPattern[];
 }> {
   const defaultCategories: MeterCategorySetting[] = [
-    { category: "electric", usage_unit: "kWh", is_billable: true, is_basic_billable: false, basic_charge_method: "fixed", basic_charge_fixed_amount: null, basic_charge_area_unit_price: null },
-    { category: "water", usage_unit: "m³", is_billable: true, is_basic_billable: false, basic_charge_method: "fixed", basic_charge_fixed_amount: null, basic_charge_area_unit_price: null },
-    { category: "gas", usage_unit: "m³", is_billable: true, is_basic_billable: false, basic_charge_method: "fixed", basic_charge_fixed_amount: null, basic_charge_area_unit_price: null },
+    { category: "electric", usage_unit: "kWh", is_billable: true, is_basic_billable: false, basic_charge_method: "fixed", basic_charge_fixed_amount: null, basic_charge_area_unit_price: null, separate_invoice_lines: false },
+    { category: "water", usage_unit: "m³", is_billable: true, is_basic_billable: false, basic_charge_method: "fixed", basic_charge_fixed_amount: null, basic_charge_area_unit_price: null, separate_invoice_lines: false },
+    { category: "gas", usage_unit: "m³", is_billable: true, is_basic_billable: false, basic_charge_method: "fixed", basic_charge_fixed_amount: null, basic_charge_area_unit_price: null, separate_invoice_lines: false },
   ];
   const defaultPeriods = [
     { pattern_name: "前々月分", start_month_offset: -2, start_day_type: "first", start_meter_day_offset: 0, end_month_offset: -2, end_day_type: "last", end_meter_day_offset: 0, sort_order: 0 },
@@ -1472,13 +1486,13 @@ export async function loadMeteringConfiguration(
   const [categories, subItems, surcharges, periodPatterns] = await Promise.all([
     client
       .from("asset_meter_category_setting")
-      .select("category, usage_unit, is_billable, is_basic_billable, basic_charge_method, basic_charge_fixed_amount, basic_charge_area_unit_price")
+      .select("category, usage_unit, is_billable, is_basic_billable, basic_charge_method, basic_charge_fixed_amount, basic_charge_area_unit_price, separate_invoice_lines")
       .eq("asset_id", assetId)
       .order("category"),
     client
       .from("asset_meter_sub_item")
       .select(
-        "asset_meter_sub_item_id, category, sub_item_name, sub_item_kind, asset_billing_line_item_id, sort_order, input_mode, input_decimal_digits, aggregation_decimal_digits, usage_rounding_mode, billing_period_pattern_id, invoice_display_unit, monthly_period_start_offset, price_mode, default_unit_price, tax_mode, tax_rounding_mode, show_unit_price_on_invoice, show_usage_on_invoice, is_monthly_fixed, calculation_mode, amount_calculation_scope, surcharge_calculation_excluded",
+        "asset_meter_sub_item_id, category, sub_item_name, sub_item_kind, asset_billing_line_item_id, sort_order, input_mode, input_decimal_digits, aggregation_decimal_digits, usage_rounding_mode, billing_period_pattern_id, invoice_display_unit, monthly_period_start_offset, price_mode, default_unit_price, tax_mode, tax_rounding_mode, show_unit_price_on_invoice, show_usage_on_invoice, invoice_by_meter_tag, is_monthly_fixed, calculation_mode, amount_calculation_scope, surcharge_calculation_excluded",
       )
       .eq("asset_id", assetId)
       .order("sort_order"),
@@ -1590,6 +1604,7 @@ export async function saveMeteringSettings(
       usage_unit: row.usage_unit,
       is_billable: row.is_billable,
       is_basic_billable: row.is_basic_billable,
+      separate_invoice_lines: row.separate_invoice_lines,
       basic_charge_method: row.basic_charge_method,
       basic_charge_fixed_amount: null,
       basic_charge_area_unit_price: row.basic_charge_method === "sqm" || row.basic_charge_method === "tsubo" ? row.basic_charge_area_unit_price : null,
@@ -1639,16 +1654,17 @@ export async function saveMeteringSettings(
       tax_rounding_mode: row.tax_rounding_mode,
       show_unit_price_on_invoice: row.show_unit_price_on_invoice,
       show_usage_on_invoice: row.show_usage_on_invoice,
+      invoice_by_meter_tag: row.invoice_by_meter_tag,
       is_monthly_fixed: row.sub_item_kind === "custom" && row.calculation_mode !== "meter",
       calculation_mode: row.calculation_mode,
       amount_calculation_scope: row.amount_calculation_scope,
       surcharge_calculation_excluded: row.surcharge_calculation_excluded,
     }));
   let subItemResult = await client.from("asset_meter_sub_item").upsert(subItemRows)
-    .select("asset_meter_sub_item_id, category, sub_item_name, sub_item_kind, asset_billing_line_item_id, sort_order, input_mode, input_decimal_digits, aggregation_decimal_digits, usage_rounding_mode, billing_period_pattern_id, invoice_display_unit, monthly_period_start_offset, asset_meter_date_setting_id, price_mode, default_unit_price, tax_mode, tax_rounding_mode, show_unit_price_on_invoice, show_usage_on_invoice, is_monthly_fixed, calculation_mode, amount_calculation_scope, surcharge_calculation_excluded");
+    .select("asset_meter_sub_item_id, category, sub_item_name, sub_item_kind, asset_billing_line_item_id, sort_order, input_mode, input_decimal_digits, aggregation_decimal_digits, usage_rounding_mode, billing_period_pattern_id, invoice_display_unit, monthly_period_start_offset, asset_meter_date_setting_id, price_mode, default_unit_price, tax_mode, tax_rounding_mode, show_unit_price_on_invoice, show_usage_on_invoice, invoice_by_meter_tag, is_monthly_fixed, calculation_mode, amount_calculation_scope, surcharge_calculation_excluded");
   if (isMissingMeterDateSettingSchema(subItemResult.error)) {
     subItemResult = await client.from("asset_meter_sub_item").upsert(subItemRows.map(({ asset_meter_date_setting_id: _dateSettingId, ...row }) => row))
-      .select("asset_meter_sub_item_id, category, sub_item_name, sub_item_kind, asset_billing_line_item_id, sort_order, input_mode, input_decimal_digits, aggregation_decimal_digits, usage_rounding_mode, billing_period_pattern_id, invoice_display_unit, monthly_period_start_offset, price_mode, default_unit_price, tax_mode, tax_rounding_mode, show_unit_price_on_invoice, show_usage_on_invoice, is_monthly_fixed, calculation_mode, amount_calculation_scope, surcharge_calculation_excluded");
+      .select("asset_meter_sub_item_id, category, sub_item_name, sub_item_kind, asset_billing_line_item_id, sort_order, input_mode, input_decimal_digits, aggregation_decimal_digits, usage_rounding_mode, billing_period_pattern_id, invoice_display_unit, monthly_period_start_offset, price_mode, default_unit_price, tax_mode, tax_rounding_mode, show_unit_price_on_invoice, show_usage_on_invoice, invoice_by_meter_tag, is_monthly_fixed, calculation_mode, amount_calculation_scope, surcharge_calculation_excluded");
   }
   fail("小分類設定を保存できませんでした", subItemResult.error);
   const surchargeRows = surcharges.map((row) => ({
@@ -1885,11 +1901,14 @@ export async function saveMeterName(
   meterId: string,
   meterName: string,
 ) {
-  const { error } = await client
+  const { data, error } = await client
     .from("asset_meter")
     .update({ meter_code: meterName.trim() })
-    .eq("asset_meter_id", meterId);
+    .eq("asset_meter_id", meterId)
+    .select("asset_meter_id, meter_code")
+    .single();
   fail("メーター名を保存できませんでした", error);
+  if (data?.meter_code !== meterName.trim()) throw new Error("メーター名の保存結果を確認できませんでした");
 }
 
 export async function confirmMeterReadingMonth(

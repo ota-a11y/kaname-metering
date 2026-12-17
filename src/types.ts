@@ -31,8 +31,10 @@ export type MeterDateSetting = { asset_meter_date_setting_id: string; date_numbe
 export type MeterTag = {
   asset_meter_tag_id: string;
   asset_id: string;
+  asset_meter_sub_item_id: string;
   tag_name: string;
   color: string;
+  asset_billing_line_item_id: string | null;
   created_at?: string;
 };
 export type ContractUnit = {
@@ -164,6 +166,7 @@ export type MeterReadingRow = {
   allocation_rounding_digits: number | null;
   allocation_rounding_mode: "floor" | "round" | "ceil" | null;
   tag: MeterTag | null;
+  use_tag_billing_line_item: boolean;
   subItem: {
     asset_meter_sub_item_id: string;
     category: UtilityCategory;
@@ -183,6 +186,7 @@ export type MeterReadingRow = {
     allocation_weight: number;
     area_sqm_snapshot: number | null;
     allocation_source_meter_id: string | null;
+    use_tag_billing_line_item: boolean;
     unit: {
       unit_id: string;
       unit_code: string;
@@ -221,6 +225,7 @@ export type MeterUnitOption = {
 
 export type MeterCategorySetting = {
   category: UtilityCategory;
+  separate_invoice_lines: boolean;
   usage_unit: string;
   is_billable: boolean;
   is_basic_billable: boolean;
@@ -250,6 +255,7 @@ export type MeterSubItem = {
   tax_rounding_mode: "none" | "floor" | "round" | "ceil";
   show_unit_price_on_invoice: boolean;
   show_usage_on_invoice: boolean;
+  invoice_by_meter_tag: boolean;
   is_monthly_fixed: boolean;
   calculation_mode: "meter" | "fixed" | "annual_fixed" | "allocated_amount";
   amount_calculation_scope: "meter" | "unit" | "tenant";
@@ -352,5 +358,7 @@ export type ConfirmedMeterAmount = {
   tax_rate: number | null;
   service_month?: string | null;
   source_meter_id?: string | null;
+  invoice_tag_id?: string | null;
+  invoice_tag_name?: string | null;
   line_sequence?: number;
 };

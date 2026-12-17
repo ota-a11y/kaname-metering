@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { build } from 'esbuild';
+import { fileURLToPath } from 'node:url';
 
-const bundled = await build({ entryPoints: [new URL('./specialCalculation.ts', import.meta.url).pathname.replace(/^\/(?=[A-Za-z]:)/, '')], bundle: true, platform: 'node', format: 'esm', write: false });
+const bundled = await build({ entryPoints: [fileURLToPath(new URL('./specialCalculation.ts', import.meta.url))], bundle: true, platform: 'node', format: 'esm', write: false });
 const { calculateSpecial, fukushimaAllocationTemplate } = await import(`data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].contents).toString('base64')}`);
 
 function readingsInput(template, usages) {
