@@ -873,7 +873,7 @@ function orderAllocationMeterBlocks(meters: MeterReadingRow[]) {
   const sourceIds = new Set(meters.flatMap((meter) => [
     ...meter.assignments.flatMap((row) => row.allocation_source_meter_id ? [row.allocation_source_meter_id] : []),
     ...meter.allocation_common_source_meter_ids,
-  ]).filter((id) => !byId.get(id) || !isCombinedPositionSource(byId.get(id)!)));
+  ]).filter((id) => !byId.get(id)?.is_allocation_reference && (!byId.get(id) || !isCombinedPositionSource(byId.get(id)!))));
   const parents = meters.filter(isAllocationDisplayParent).sort((left, right) => left.sort_order - right.sort_order);
   const regularMeters = meters.filter((meter) => !sourceIds.has(meter.asset_meter_id) && !isAllocationDisplayParent(meter));
   const result = [...regularMeters];
@@ -884,7 +884,7 @@ function orderAllocationMeterBlocks(meters: MeterReadingRow[]) {
     ];
     const block = [meter, ...parentSourceIds
       .map((sourceId) => byId.get(sourceId))
-      .filter((source): source is MeterReadingRow => Boolean(source) && !isCombinedPositionSource(source!))
+      .filter((source): source is MeterReadingRow => Boolean(source) && !source?.is_allocation_reference && !isCombinedPositionSource(source!))
       .sort((left, right) => left.sort_order - right.sort_order)];
     // The parent and its source meters are calculation inputs, not tenant meters.
     // Keep their block outside all tenant rows so it cannot split a tenant's rowspan.
@@ -3652,8 +3652,8 @@ function SettingsView({
   const [allocationTagBillingByUnit, setAllocationTagBillingByUnit] = useState<Record<string, boolean>>({});
   const [allocationRoundingDigits, setAllocationRoundingDigits] = useState(activeSubItem?.aggregation_decimal_digits ?? 1);
   const [allocationRoundingMode, setAllocationRoundingMode] = useState<"floor" | "round" | "ceil">(activeSubItem?.usage_rounding_mode ?? "round");
-  const emptyAllocationSourceRow = () => ({ key: crypto.randomUUID(), sourceMeterId: "", name: "", tagId: "", unitId: "" });
-  const [allocationSourceRows, setAllocationSourceRows] = useState<Array<{ key: string; sourceMeterId: string; name: string; tagId: string; unitId: string }>>([]);
+  const emptyAllocationSourceRow = () => ({ key: crypto.randomUUID(), sourceMeterId: "", name: "", tagId: "", unitId: "", existing: false });
+  const [allocationSourceRows, setAllocationSourceRows] = useState<Array<{ key: string; sourceMeterId: string; name: string; tagId: string; unitId: string; existing: boolean }>>([]);
   const [draggingAllocationSourceKey, setDraggingAllocationSourceKey] = useState<string | null>(null);
   const [removedAllocationSourceMeterIds, setRemovedAllocationSourceMeterIds] = useState<string[]>([]);
   const [combinedAllocationOpen, setCombinedAllocationOpen] = useState(false);
@@ -3827,10 +3827,10 @@ function SettingsView({
       setAllocationSourceRows(currentAssignments[0]?.allocation_method === "meter_usage"
         ? [...currentAssignments.map((row) => {
             const source = orderedMeters.find((meter) => meter.asset_meter_id === row.allocation_source_meter_id);
-            return { key: row.asset_meter_unit_assignment_id, sourceMeterId: row.allocation_source_meter_id ?? "", name: source?.meter_label ?? source?.meter_code ?? "", tagId: source?.tag?.asset_meter_tag_id ?? "", unitId: row.unit_id };
+            return { key: row.asset_meter_unit_assignment_id, sourceMeterId: row.allocation_source_meter_id ?? "", name: source?.meter_label ?? source?.meter_code ?? "", tagId: source?.tag?.asset_meter_tag_id ?? "", unitId: row.unit_id, existing: Boolean(source?.is_allocation_reference) };
           }), ...(meter?.allocation_common_source_meter_ids.map((sourceId) => {
             const source = orderedMeters.find((candidate) => candidate.asset_meter_id === sourceId);
-            return { key: `common:${sourceId}`, sourceMeterId: sourceId, name: source?.meter_label ?? source?.meter_code ?? "", tagId: "", unitId: "__common__" };
+            return { key: `common:${sourceId}`, sourceMeterId: sourceId, name: source?.meter_label ?? source?.meter_code ?? "", tagId: "", unitId: "__common__", existing: Boolean(source?.is_allocation_reference) };
           }) ?? [])]
         : [emptyAllocationSourceRow(), emptyAllocationSourceRow()]);
       return;
@@ -4100,6 +4100,14 @@ function SettingsView({
     if (!allocationMeterId) return;
     const selected = sortedUnits.filter((unit) => allocationWeights[unit.unit_id] !== undefined);
     const sourceRows = allocationSourceRows.filter((row) => row.name.trim() || row.unitId);
+    if (allocationMethod === "meter_usage" && sourceRows.some((row) => row.existing && (!row.sourceMeterId || row.sourceMeterId === allocationMeterId))) {
+      onError("按分対象とは別の通常メーターを選択してください。");
+      return;
+    }
+    if (allocationMethod === "meter_usage" && new Set(sourceRows.filter((row) => row.sourceMeterId).map((row) => row.sourceMeterId)).size !== sourceRows.filter((row) => row.sourceMeterId).length) {
+      onError("同じメーターを複数の按分先に指定できません。");
+      return;
+    }
     const allocationCount = allocationMethod === "meter_usage" ? sourceRows.length : selected.length;
     if (allocationCount < 2) {
       onError("複数区画を2区画以上選択してください。");
@@ -4140,7 +4148,7 @@ function SettingsView({
       return;
     }
     const allocations = allocationMethod === "meter_usage"
-      ? sourceRows.map((row) => ({ unitId: row.unitId, weight: 1, sourceMeterId: row.sourceMeterId || null, sourceMeterName: row.name, sourceMeterLabel: row.name, sourceMeterTagId: row.unitId === "__common__" ? null : row.tagId || null, useTagBillingLineItem: Boolean(allocationTagBillingByUnit[row.unitId]) }))
+      ? sourceRows.map((row) => ({ unitId: row.unitId, weight: 1, sourceMeterId: row.sourceMeterId || null, sourceMeterName: row.name, sourceMeterLabel: row.name, sourceMeterTagId: row.unitId === "__common__" ? null : row.tagId || null, existingSource: row.existing, useTagBillingLineItem: Boolean(allocationTagBillingByUnit[row.unitId]) }))
       : selected.map((unit) => ({
           unitId: unit.unit_id,
           weight: allocationMethod === "area" ? Number(unit.rentable_area_sqm) : Number(allocationWeights[unit.unit_id]),
@@ -4158,7 +4166,7 @@ function SettingsView({
       }
       await assignMeterUnits(supabase!, targetMeterId, allocationMethod, allocations, monthStart);
       await saveMeterAllocationRounding(supabase!, targetMeterId, allocationRoundingDigits, allocationRoundingMode);
-      await Promise.all(removedAllocationSourceMeterIds.map((sourceMeterId) => deleteMeter(supabase!, sourceMeterId)));
+      await Promise.all(removedAllocationSourceMeterIds.filter((sourceMeterId) => !orderedMeters.find((meter) => meter.asset_meter_id === sourceMeterId)?.is_allocation_reference).map((sourceMeterId) => deleteMeter(supabase!, sourceMeterId)));
       setRemovedAllocationSourceMeterIds([]);
       if (allocationMethod === "meter_usage") {
         const linkedSourceIds = await loadAllocationSourceMeterIds(supabase!, targetMeterId);
@@ -4171,7 +4179,7 @@ function SettingsView({
             ?? linkedSources?.find((candidate) => candidate.meter_label === row.name || candidate.meter_code === row.name);
           if (!source) throw new Error(`按分用メーター「${row.name}」の保存結果を確認できませんでした。`);
           return source.asset_meter_id;
-        });
+        }).filter((sourceId) => !sourceRows.some((row) => row.sourceMeterId === sourceId && row.existing));
         const meterIds = orderedMeters
           .filter((meter) => meter.subItem.asset_meter_sub_item_id === subItemId && !removedAllocationSourceMeterIds.includes(meter.asset_meter_id))
           .map((meter) => meter.asset_meter_id);
@@ -4723,12 +4731,12 @@ function SettingsView({
                 <div className="meter-source-head draggable-source-head"><span /><span>按分名</span><span>タグ</span><span>紐づけ先（区画・共用部）</span><span /></div>
                 {allocationSourceRows.map((row) => <div className={`meter-source-row draggable-source-row ${draggingAllocationSourceKey === row.key ? "is-dragging" : ""}`} key={row.key} onDragOver={(event) => { if (draggingAllocationSourceKey) event.preventDefault(); }} onDrop={(event) => { event.preventDefault(); const sourceKey = draggingAllocationSourceKey || event.dataTransfer.getData("text/plain"); setDraggingAllocationSourceKey(null); if (!sourceKey || sourceKey === row.key) return; setAllocationSourceRows((current) => { const from = current.findIndex((candidate) => candidate.key === sourceKey); const to = current.findIndex((candidate) => candidate.key === row.key); if (from < 0 || to < 0) return current; const next = [...current]; const [moved] = next.splice(from, 1); next.splice(to, 0, moved); return next; }); }}>
                   <span className="drag-handle" draggable role="button" tabIndex={0} aria-label={`${row.name || "按分用メーター"}をドラッグして並べ替え`} title="ドラッグして並べ替え" onDragStart={(event) => { setDraggingAllocationSourceKey(row.key); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", row.key); }} onDragEnd={() => setDraggingAllocationSourceKey(null)}>⠿</span>
-                  <input type="text" maxLength={80} value={row.name} placeholder="例：按分用①" onChange={(event) => setAllocationSourceRows((current) => current.map((candidate) => candidate.key === row.key ? { ...candidate, name: event.target.value } : candidate))} />
-                  <select disabled={row.unitId === "__common__"} value={row.tagId} onChange={(event) => setAllocationSourceRows((current) => current.map((candidate) => candidate.key === row.key ? { ...candidate, tagId: event.target.value } : candidate))}><option value="">—</option>{tags.map((tag) => <option key={tag.asset_meter_tag_id} value={tag.asset_meter_tag_id}>{tag.tag_name}</option>)}</select>
-                  <select value={row.unitId} onChange={(event) => setAllocationSourceRows((current) => current.map((candidate) => candidate.key === row.key ? { ...candidate, unitId: event.target.value, ...(event.target.value === "__common__" ? { tagId: "" } : {}) } : candidate))}><option value="">選択してください</option><option value="__common__">共用部</option>{sortedUnits.map((unit) => <option key={unit.unit_id} value={unit.unit_id}>{unitOptionLabel(unit)}</option>)}</select>
+                  <div className="meter-source-name"><select aria-label="按分元メーター" value={row.existing ? row.sourceMeterId : ""} onChange={(event) => { const source = orderedMeters.find((meter) => meter.asset_meter_id === event.target.value); setAllocationSourceRows((current) => current.map((candidate) => candidate.key === row.key ? source ? { ...candidate, sourceMeterId: source.asset_meter_id, name: source.meter_label ?? source.meter_code, tagId: source.tag?.asset_meter_tag_id ?? "", unitId: activeAssignment(source)?.unit_id ?? "", existing: true } : emptyAllocationSourceRow() : candidate)); }}><option value="">新しい按分用メーター</option>{orderedMeters.filter((meter) => meter.asset_meter_id !== allocationMeterId && !meter.is_allocation_source && meter.subItem.asset_meter_sub_item_id === subItemId && activeAssignment(meter)?.unit_id).map((meter) => <option key={meter.asset_meter_id} value={meter.asset_meter_id}>{meter.meter_label ?? meter.meter_code}</option>)}</select><input type="text" maxLength={80} value={row.name} disabled={row.existing} placeholder="例：按分用①" onChange={(event) => setAllocationSourceRows((current) => current.map((candidate) => candidate.key === row.key ? { ...candidate, name: event.target.value } : candidate))} /></div>
+                  <select disabled={row.existing || row.unitId === "__common__"} value={row.tagId} style={tags.find((tag) => tag.asset_meter_tag_id === row.tagId) ? { backgroundColor: tags.find((tag) => tag.asset_meter_tag_id === row.tagId)!.color, color: readableTextColor(tags.find((tag) => tag.asset_meter_tag_id === row.tagId)!.color) } : undefined} onChange={(event) => setAllocationSourceRows((current) => current.map((candidate) => candidate.key === row.key ? { ...candidate, tagId: event.target.value } : candidate))}><option value="">—</option>{tags.map((tag) => <option key={tag.asset_meter_tag_id} value={tag.asset_meter_tag_id}>{tag.tag_name}</option>)}</select>
+                  <select disabled={row.existing} value={row.unitId} onChange={(event) => setAllocationSourceRows((current) => current.map((candidate) => candidate.key === row.key ? { ...candidate, unitId: event.target.value, ...(event.target.value === "__common__" ? { tagId: "" } : {}) } : candidate))}><option value="">選択してください</option><option value="__common__">共用部</option>{sortedUnits.map((unit) => <option key={unit.unit_id} value={unit.unit_id}>{unitOptionLabel(unit)}</option>)}</select>
                   <span className="meter-source-actions">
                     <button type="button" className="danger-text" disabled={allocationSourceRows.length <= 2} onClick={() => {
-                      if (row.sourceMeterId) setRemovedAllocationSourceMeterIds((current) => [...current, row.sourceMeterId]);
+                      if (row.sourceMeterId && !row.existing) setRemovedAllocationSourceMeterIds((current) => [...current, row.sourceMeterId]);
                       setAllocationSourceRows((current) => current.filter((candidate) => candidate.key !== row.key));
                     }}>削除</button>
                   </span>

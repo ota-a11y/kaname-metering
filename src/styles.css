@@ -1677,7 +1677,7 @@ td ul {
 .meter-adjustment-form textarea { resize: vertical; }
 .meter-adjustment-ratio { display: grid; grid-template-columns: 1fr auto 1fr; align-items: end; gap: 12px; }
 .meter-adjustment-ratio > span { padding-bottom: 10px; color: #65756f; font-weight: 800; }
-.meter-allocation-modal { width: min(960px, 100%); }
+.meter-allocation-modal { width: min(1200px, calc(100vw - 32px)); }
 .meter-allocation-form { display: grid; gap: 16px; margin-top: 18px; }
 .meter-allocation-form > label { display: grid; gap: 6px; color: #52645e; font-size: 12px; font-weight: 700; }
 .meter-allocation-form > label select,
@@ -1709,7 +1709,8 @@ td ul {
 .meter-allocation-row .allocation-missing { color: #b33f49; }
 .meter-allocation-form > p { margin: 0; color: #65756f; font-size: 11px; }
 .meter-source-head, .meter-source-row { display: grid; grid-template-columns: minmax(130px, .7fr) minmax(110px, .5fr) minmax(220px, 1.2fr) 112px; align-items: center; gap: 10px; min-height: 46px; padding: 0 12px; }
-.meter-source-head.draggable-source-head, .meter-source-row.draggable-source-row { grid-template-columns: 24px minmax(130px, .7fr) minmax(110px, .5fr) minmax(220px, 1.2fr) 48px; }
+.meter-source-head.draggable-source-head, .meter-source-row.draggable-source-row { grid-template-columns: 24px minmax(390px, 1.5fr) minmax(140px, .5fr) minmax(260px, 1fr) 48px; }
+.meter-source-name { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(180px, 1fr); gap: 8px; min-width: 0; }
 .meter-source-row.draggable-source-row .drag-handle { cursor: grab; user-select: none; text-align: center; color: #758a80; }
 .meter-source-row.draggable-source-row .drag-handle:active { cursor: grabbing; }
 .meter-source-row.draggable-source-row.is-dragging { opacity: .55; }

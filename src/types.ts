@@ -140,6 +140,7 @@ export type MeterReadingRow = {
   child_meter_ids: string[];
   is_rate_source: boolean;
   is_allocation_source: boolean;
+  is_allocation_reference: boolean;
   sort_order: number;
   meter_code: string;
   meter_label: string | null;
