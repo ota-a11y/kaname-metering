@@ -1052,6 +1052,11 @@ td ul {
 .resizable-configuration-table td.align-left select { text-align: left; text-align-last: left; }
 .configuration-table input[type="checkbox"] { width: auto; }
 .surcharge-setting-row { background: #fff9e8; }
+.sub-item-settings-modal .configuration-table tbody tr.surcharge-setting-row td:nth-child(4),
+.sub-item-settings-modal .configuration-table tbody tr.surcharge-setting-row td:nth-child(6),
+.sub-item-settings-modal .configuration-table tbody tr.surcharge-setting-row td:nth-child(8) { display: none; }
+.sub-item-settings-modal .configuration-table tbody tr.surcharge-setting-row td:nth-child(5)::before { content: "請求期間"; }
+.sub-item-settings-modal .configuration-table tbody tr.surcharge-setting-row td:nth-child(7)::before { content: "適用する検針日"; }
 .configuration-table th:first-child,
 .configuration-table td.sub-item-drag-cell { width: 44px; padding-inline: 8px; }
 .configuration-table tr.is-dragging { opacity: .42; }
