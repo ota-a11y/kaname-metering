@@ -708,7 +708,7 @@ export async function loadMeterReadings(
         entry: currentEntry
           ? {
               ...currentEntry,
-              previous_reading: previousReading ?? null,
+          previous_reading: previousReading ?? currentEntry.previous_reading ?? null,
             }
           : previousReading == null
             ? null

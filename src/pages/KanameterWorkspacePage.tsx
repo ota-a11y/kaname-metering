@@ -815,8 +815,9 @@ function storedMeterUsage(meter: MeterReadingRow) {
   if (meter.fixedValue) return meter.fixedValue.usage;
   const savedUsage = Number(meter.entry?.usage_amount ?? 0);
   if (effectiveInputMode(meter) !== "reading") return savedUsage;
-  const previous = Number(meter.entry?.previous_reading);
-  const current = Number(meter.entry?.current_reading);
+  if (meter.entry?.previous_reading == null || meter.entry.current_reading == null) return savedUsage;
+  const previous = Number(meter.entry.previous_reading);
+  const current = Number(meter.entry.current_reading);
   if (!Number.isFinite(previous) || !Number.isFinite(current)) return savedUsage;
   // 一周処理時は補正済み使用量を使い、通常時は検針画面と同じ差分を算出する。
   return current < previous ? savedUsage : current - previous;
@@ -906,7 +907,8 @@ function currentMeterUsage(
     return Number.isFinite(usage) ? roundedMeterUsage(meter, usage) : 0;
   }
   if (entered == null) return roundedMeterUsage(meter, storedMeterUsage(meter));
-  const previous = Number(meter.entry?.previous_reading ?? 0);
+  if (meter.entry?.previous_reading == null) return roundedMeterUsage(meter, storedMeterUsage(meter));
+  const previous = Number(meter.entry.previous_reading);
   const rollover = rolloverValues[meter.asset_meter_id];
   const usage = entered < previous && rollover
     ? rollover - previous + entered
@@ -5641,11 +5643,14 @@ function CustomItemTable(props: {
     const raw = values[meter.asset_meter_id];
     if (raw !== undefined && raw.trim() === "") return 0;
     const entered = raw !== undefined && raw !== "" ? Number(raw) : null;
-    const previous = Number(meter.entry?.previous_reading ?? 0);
+    const previousReading = meter.entry?.previous_reading;
+    const previous = Number(previousReading);
     const rolloverValue = rolloverValues[meter.asset_meter_id];
     const usage = effectiveInputMode(meter) === "reading"
       ? entered === null
         ? storedMeterUsage(meter)
+        : previousReading == null
+          ? storedMeterUsage(meter)
         : entered < previous && rolloverValue
           ? rolloverValue - previous + entered
           : entered - previous
@@ -6378,13 +6383,13 @@ function CustomItemTable(props: {
                 <td className="numeric">{calculationOnly || previousYearUsage == null ? "—" : formatUsage(previousYearUsage, aggregationDigits)}</td>
                 <td className="numeric">{calculationOnly ? "—" : formatComparison(comparisonRatio(currentUsage, previousYearUsage))}</td>
               </tr>
-              {tenantAllocationResults.map((result) => (
-                <tr className="unit-group-end tenant-group-end" key={`allocation-result:${result.parent.asset_meter_id}:${result.assignment.unit_id}`}>
+              {tenantAllocationResults.map((result, resultIndex) => (
+                <tr className={resultIndex === tenantAllocationResults.length - 1 ? "unit-group-end tenant-group-end" : "allocation-result-intermediate"} key={`allocation-result:${result.parent.asset_meter_id}:${result.assignment.unit_id}`}>
                   <td><strong className="meter-code-with-tag">{result.source.tag && <span className="meter-tag-badge" style={{ backgroundColor: result.source.tag.color, color: readableTextColor(result.source.tag.color) }}>{result.source.tag.tag_name}</span>}<span className="allocation-result-meter-code">└{result.parent.meter_label ?? result.parent.meter_code} 按分</span></strong>{allocationBreakdown(result)}</td>
                   {showsInclusiveAndExclusiveAmounts && <td className={`numeric unit-price-cell ${unitPriceClass(result.price)}`}>{unitPricesForDisplay(result.price, result.contract).inclusive == null ? "—" : formatYen(unitPricesForDisplay(result.price, result.contract).inclusive)}</td>}
                   <td className={`numeric unit-price-cell ${unitPriceClass(result.price)}`}>{formatYen(unitPricesForDisplay(result.price, result.contract).exclusive)}</td>
                   {showReadings && <><td className="numeric reading-value">—</td><td className="numeric reading-value">—</td></>}
-                  <td className="numeric meter-usage"><strong>{formatUsage(result.usage, result.digits)}</strong></td>
+                  <td className="numeric meter-usage">{formatUsage(result.usage, result.digits)}</td>
                   <td className="numeric">{result.previous == null ? "—" : formatUsage(result.previous, result.digits)}</td>
                   <td className="numeric">{formatComparison(comparisonRatio(result.usage, result.previous))}</td>
                   <td className="numeric">{result.previousYear == null ? "—" : formatUsage(result.previousYear, result.digits)}</td>
@@ -6430,7 +6435,7 @@ function CustomItemTable(props: {
               {showsInclusiveAndExclusiveAmounts && <td className="numeric unit-price-cell">{prices.inclusive == null ? "—" : formatYen(prices.inclusive)}</td>}
               <td className="numeric unit-price-cell">{formatYen(prices.exclusive)}</td>
               {showReadings && <><td className="numeric reading-value">—</td><td className="numeric reading-value">—</td></>}
-              <td className="numeric meter-usage"><strong>{formatUsage(result.usage, result.digits)}</strong></td>
+              <td className="numeric meter-usage">{formatUsage(result.usage, result.digits)}</td>
               {showsUnitUsage && firstInChargeGroup && <td className={`numeric unit-total ${chargeGroupEndsUnit && unitEndsTenant ? "tenant-boundary" : ""}`} rowSpan={chargeResults.length}><span className="merged-value">{formatUsage(unitCharge.usage, unitDigits)}</span></td>}
               {showsUnitAmount && firstInChargeGroup && <td className={`numeric unit-amount ${chargeGroupEndsUnit && unitEndsTenant ? "tenant-boundary" : ""}`} rowSpan={chargeResults.length}><span className="merged-value">{formatYen(unitCharge.amount)}</span></td>}
               {firstInTenant && <><td className="numeric tenant-total" rowSpan={tenantResults.length}>{formatUsage(tenantCharge.usage, result.digits)}</td>

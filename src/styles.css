@@ -1303,6 +1303,7 @@ td ul {
 .utility-electric .workspace-data-table tbody tr.tenant-group-end td { border-bottom: 1px solid #d4a600; }
 .utility-water .workspace-data-table tbody tr.tenant-group-end td { border-bottom: 1px solid #2584c4; }
 .utility-gas .workspace-data-table tbody tr.tenant-group-end td { border-bottom: 1px solid #c94a43; }
+:is(.utility-electric, .utility-water, .utility-gas) .workspace-data-table tbody tr.allocation-result-intermediate td { border-bottom-color: transparent; }
 .utility-electric .workspace-data-table tbody td.floor-identity.floor-identity,
 .utility-electric .workspace-data-table tbody td.unit-identity.unit-identity,
 .utility-electric .workspace-data-table tbody td.unit-total.unit-total,
