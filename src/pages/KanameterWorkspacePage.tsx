@@ -5815,11 +5815,11 @@ function CustomItemTable(props: {
       .filter((assignment) => assignment.unit_id === result.assignment.unit_id && assignment.allocation_source_meter_id)
       .map((assignment) => meters.find((meter) => meter.asset_meter_id === assignment.allocation_source_meter_id))
       .filter((meter): meter is MeterReadingRow => Boolean(meter));
-    return <details className="allocation-breakdown"><summary>按分内訳</summary>
-      <div>元メーター: {result.parent.meter_label ?? result.parent.meter_code}／使用量 {formatUsage(rawChargeUsage(result.parent), result.digits)}</div>
-      {sources.map((source) => <div key={source.asset_meter_id}>{source.meter_label ?? source.meter_code}: {formatUsage(rawMeterUsage(source), result.digits)}</div>)}
-      <div>按分結果: {formatUsage(result.usage, result.digits)}</div>
-    </details>;
+    return [
+      `元メーター: ${result.parent.meter_label ?? result.parent.meter_code}／使用量 ${formatUsage(rawChargeUsage(result.parent), result.digits)}`,
+      ...sources.map((source) => `${source.meter_label ?? source.meter_code}: ${formatUsage(rawMeterUsage(source), result.digits)}`),
+      `按分結果: ${formatUsage(result.usage, result.digits)}`,
+    ].join("\n");
   };
   const chargeForMeters = (targetMeters: MeterReadingRow[], targetAllocations: AllocationResult[] = []) => {
     const first = targetMeters[0] ?? targetAllocations[0]?.parent;
@@ -6385,7 +6385,7 @@ function CustomItemTable(props: {
               </tr>
               {tenantAllocationResults.map((result, resultIndex) => (
                 <tr className={resultIndex === tenantAllocationResults.length - 1 ? "unit-group-end tenant-group-end" : "allocation-result-intermediate"} key={`allocation-result:${result.parent.asset_meter_id}:${result.assignment.unit_id}`}>
-                  <td className="meter-code-cell"><strong className="meter-code-with-tag">{result.source.tag && <span className="meter-tag-badge" style={{ backgroundColor: result.source.tag.color, color: readableTextColor(result.source.tag.color) }}>{result.source.tag.tag_name}</span>}<span className="allocation-result-meter-code">└{result.parent.meter_label ?? result.parent.meter_code} 按分</span></strong>{allocationBreakdown(result)}</td>
+                  <td className="meter-code-cell"><strong className="meter-code-with-tag">{result.source.tag && <span className="meter-tag-badge" style={{ backgroundColor: result.source.tag.color, color: readableTextColor(result.source.tag.color) }}>{result.source.tag.tag_name}</span>}<span className="allocation-result-meter-code" title={allocationBreakdown(result)}>{result.parent.meter_label ?? result.parent.meter_code} 按分</span></strong></td>
                   {showsInclusiveAndExclusiveAmounts && <td className={`numeric unit-price-cell ${unitPriceClass(result.price)}`}>{unitPricesForDisplay(result.price, result.contract).inclusive == null ? "—" : formatYen(unitPricesForDisplay(result.price, result.contract).inclusive)}</td>}
                   <td className={`numeric unit-price-cell ${unitPriceClass(result.price)}`}>{formatYen(unitPricesForDisplay(result.price, result.contract).exclusive)}</td>
                   {showReadings && <><td className="numeric reading-value">—</td><td className="numeric reading-value">—</td></>}
@@ -6431,7 +6431,7 @@ function CustomItemTable(props: {
               {firstInTenant && <td className="tenant-cell tenant-identity" rowSpan={tenantResults.length}><span className="merged-value"><TenantNameWithRounding name={result.contract.contract?.tenant?.tenant_name ?? "空室"} contracts={tenantResults.map((row) => row.contract)} /></span></td>}
               {firstInFloor && <td className={`floor-identity ${floorEndsTenant ? "tenant-boundary" : ""}`} rowSpan={floorResults.length}><span className="merged-value">{formatFloor(unit?.floor_label)}</span></td>}
               {firstInUnit && <td className={`unit-identity ${unitEndsTenant ? "tenant-boundary" : ""}`} rowSpan={unitResults.length}><span className="merged-value">{unit?.unit_name || unit?.unit_code || "未割当"}</span></td>}
-              <td className="meter-code-cell"><strong className="meter-code-with-tag allocation-result-meter-code">{result.source.tag && <span className="meter-tag-badge" style={{ backgroundColor: result.source.tag.color, color: readableTextColor(result.source.tag.color) }}>{result.source.tag.tag_name}</span>}└{result.parent.meter_label ?? result.parent.meter_code} 按分</strong>{allocationBreakdown(result)}</td>
+              <td className="meter-code-cell"><strong className="meter-code-with-tag">{result.source.tag && <span className="meter-tag-badge" style={{ backgroundColor: result.source.tag.color, color: readableTextColor(result.source.tag.color) }}>{result.source.tag.tag_name}</span>}<span className="allocation-result-meter-code" title={allocationBreakdown(result)}>{result.parent.meter_label ?? result.parent.meter_code} 按分</span></strong></td>
               {showsInclusiveAndExclusiveAmounts && <td className="numeric unit-price-cell">{prices.inclusive == null ? "—" : formatYen(prices.inclusive)}</td>}
               <td className="numeric unit-price-cell">{formatYen(prices.exclusive)}</td>
               {showReadings && <><td className="numeric reading-value">—</td><td className="numeric reading-value">—</td></>}
