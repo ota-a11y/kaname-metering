@@ -4586,7 +4586,7 @@ function SettingsView({
                     </div>
                   </td>
                   <td>
-                    <div className="unit-assignment-control">
+                    <div className={`unit-assignment-control ${combinedAllocation || activeAssignments(meter).length > 1 && !meter.is_allocation_source ? "has-allocation-settings" : ""}`}>
                       <select disabled={meter.is_allocation_source || combinedAllocation} title={combinedAllocation ? "合算按分設定から変更してください" : meter.is_allocation_source ? "按分設定から変更してください" : undefined} value={meter.is_rate_source && allowsRateSource ? rateSourceUnitValue : activeAssignments(meter).length > 1 ? "__multiple__" : assignment?.tenant_id ? "__tenant_only__" : assignment?.unit_id ?? ""} onChange={(event) => { if (event.target.value === "__tenant_only__") { setTenantSelectionDraft(assignment?.tenant_id ?? tenantOnlyOptions[0]?.[0] ?? ""); setTenantSelectionMeterId(meter.asset_meter_id); } else void changeUnit(meter.asset_meter_id, event.target.value); }}>
                         {allowsRateSource && <option value={rateSourceUnitValue}>大元メーター</option>}
                         <option value="__multiple__">複数区画を選択</option>
