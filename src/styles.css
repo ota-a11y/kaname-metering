@@ -1795,7 +1795,7 @@ td ul {
 .meter-input-table { min-width: 980px; }
 .meter-input-table th, .meter-input-table td { text-align: center; }
 .meter-input-table td.numeric, .meter-input-table td.reading-entry-cell { text-align: right; }
-.meter-input-table th:first-child, .meter-input-table td.meter-code-cell { text-align: left; }
+.meter-input-table thead tr:first-child th:first-child, .meter-input-table td.meter-code-cell { text-align: left; }
 .meter-input-table td:nth-child(2) { text-align: left; }
 .meter-input-table .reading-input { width: 100%; max-width: 130px; text-align: right; }
 .meter-reading-table thead th, .meter-input-table thead th { text-align: center; }
