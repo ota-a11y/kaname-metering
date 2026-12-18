@@ -1531,6 +1531,9 @@ td ul {
   border: 1px solid #dce5e1;
   background: #fff;
 }
+.meter-settings > .table-wrap { max-height: max(280px, calc(100vh - 320px)); overflow: auto; }
+.meter-settings-table { border-collapse: separate; border-spacing: 0; }
+.meter-settings-table thead th { position: sticky; top: 0; z-index: 3; background: #fff6c7; }
 .meter-settings h1 { margin: 2px 0 5px; font-size: 23px; }
 .meter-settings header p:last-child { margin: 0; color: #74827d; font-size: 12px; }
 .meter-settings-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 26px; border-bottom: 1px solid #e4ebe8; }
