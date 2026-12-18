@@ -730,12 +730,10 @@ function adjustedMeterUsage(
     : meter.parent_meter_id ? [meter.parent_meter_id] : [];
   // 親メーターの実測使用量から、設定したすべての子メーター使用量を差し引く。
   // 例: 親A=1,500、子B=300、子C=200の場合、Aの処理後使用量は1,000。
-  const childUsage = effectiveInputMode(meter) === "reading"
-    ? childIds.reduce((sum, childId) => {
-        const child = meters.find((row) => row.asset_meter_id === childId);
-        return sum + (child ? usageFor(child) : 0);
-      }, 0)
-    : 0;
+  const childUsage = childIds.reduce((sum, childId) => {
+    const child = meters.find((row) => row.asset_meter_id === childId);
+    return sum + (child ? usageFor(child) : 0);
+  }, 0);
   const adjustedOwnUsage = ownUsage - childUsage;
   if (!meter.allocation_common_source_meter_ids.length || meter.assignments.some((row) => row.allocation_method === "meter_usage")) {
     return adjustedOwnUsage;
@@ -4600,6 +4598,9 @@ function SettingsView({
                           </option>
                         ))}
                       </select>
+                      {combinedAllocation ? <button type="button" onClick={() => openCombinedAllocation(meter)}>按分設定</button>
+                        : activeAssignments(meter).length > 1 && !meter.is_allocation_source ? <button type="button" onClick={() => void changeUnit(meter.asset_meter_id, "__multiple__")}>按分設定</button>
+                        : null}
                     </div>
                   </td>
                   <td><input type="checkbox" aria-label={`${meter.meter_code}を読取値で入力`} checked={effectiveInputMode(meter) === "reading"} disabled={saving || meter.subItem.input_mode === "reading" || (meter.subItem.input_mode !== "mixed" && !isAllocationDisplayParent(meter))} title={meter.subItem.input_mode === "mixed" || isAllocationDisplayParent(meter) ? undefined : "メーターごとに選択する設定で変更できます"} onChange={(event) => void changeInputOverride(meter, event.target.checked)} /></td>
@@ -4608,14 +4609,10 @@ function SettingsView({
                     {(meter.reading_decimal_digits != null || meter.usage_input_decimal_digits != null) && <button type="button" className="meter-adjustment-status" onClick={() => openInputDigits(meter)}>設定済み</button>}
                   </div></td>
                   <td>
-                    {combinedAllocation ? (
-                      <div className="allocation-settings-cell"><button type="button" onClick={() => openCombinedAllocation(meter)}>按分設定</button></div>
-                    ) : activeAssignments(meter).length > 1 && !meter.is_allocation_source ? (
-                      <div className="allocation-settings-cell"><button type="button" onClick={() => void changeUnit(meter.asset_meter_id, "__multiple__")}>按分設定</button></div>
-                    ) : effectiveInputMode(meter) === "reading" && !meter.is_rate_source && activeAssignments(meter).length <= 1 ? (
+                    {!meter.is_rate_source && !meter.is_allocation_source ? (
                       <div className="meter-adjustment-control">
-                        <input type="checkbox" aria-label={`${meter.meter_code}の子メーター設定`} checked={(meter.child_meter_ids?.length ?? 0) > 0 || Boolean(meter.parent_meter_id)} disabled={saving || meter.is_allocation_source} onChange={(event) => event.target.checked ? (setChildMeterDraft(meter.child_meter_ids?.length ? meter.child_meter_ids : meter.parent_meter_id ? [meter.parent_meter_id] : []), setChildMeterId(meter.asset_meter_id)) : void disableChildren(meter)} />
-                        {((meter.child_meter_ids?.length ?? 0) > 0 || meter.parent_meter_id) && <button type="button" className="meter-adjustment-status" disabled={meter.is_allocation_source} onClick={() => { setChildMeterDraft(meter.child_meter_ids?.length ? meter.child_meter_ids : meter.parent_meter_id ? [meter.parent_meter_id] : []); setChildMeterId(meter.asset_meter_id); }}>設定済み</button>}
+                        <input type="checkbox" aria-label={`${meter.meter_code}の子メーター設定`} checked={(meter.child_meter_ids?.length ?? 0) > 0 || Boolean(meter.parent_meter_id)} disabled={saving} onChange={(event) => event.target.checked ? (setChildMeterDraft(meter.child_meter_ids?.length ? meter.child_meter_ids : meter.parent_meter_id ? [meter.parent_meter_id] : []), setChildMeterId(meter.asset_meter_id)) : void disableChildren(meter)} />
+                        {((meter.child_meter_ids?.length ?? 0) > 0 || meter.parent_meter_id) && <button type="button" className="meter-adjustment-status" disabled={saving} onClick={() => { setChildMeterDraft(meter.child_meter_ids?.length ? meter.child_meter_ids : meter.parent_meter_id ? [meter.parent_meter_id] : []); setChildMeterId(meter.asset_meter_id); }}>設定済み</button>}
                       </div>
                     ) : null}
                   </td>
@@ -5811,12 +5808,17 @@ function CustomItemTable(props: {
   type AllocationResult = (typeof allocationResults)[number];
   const displayTagKeyForAllocation = (result: AllocationResult) => displayTagKeyForAssignment(result.parent, result.assignment);
   const allocationBreakdown = (result: AllocationResult) => {
+    const childMeters = result.parent.child_meter_ids
+      .map((childId) => meters.find((meter) => meter.asset_meter_id === childId))
+      .filter((meter): meter is MeterReadingRow => Boolean(meter));
     const sources = result.parent.assignments
       .filter((assignment) => assignment.unit_id === result.assignment.unit_id && assignment.allocation_source_meter_id)
       .map((assignment) => meters.find((meter) => meter.asset_meter_id === assignment.allocation_source_meter_id))
       .filter((meter): meter is MeterReadingRow => Boolean(meter));
     return [
-      `元メーター: ${result.parent.meter_label ?? result.parent.meter_code}／使用量 ${formatUsage(rawChargeUsage(result.parent), result.digits)}`,
+      `元メーター: ${result.parent.meter_label ?? result.parent.meter_code}／実測 ${formatUsage(rawMeterUsage(result.parent), result.digits)}`,
+      ...childMeters.map((child) => `子メーター差引: ${child.meter_label ?? child.meter_code} ${formatUsage(rawMeterUsage(child), result.digits)}`),
+      `按分対象使用量: ${formatUsage(rawChargeUsage(result.parent), result.digits)}`,
       ...sources.map((source) => `${source.meter_label ?? source.meter_code}: ${formatUsage(rawMeterUsage(source), result.digits)}`),
       `按分結果: ${formatUsage(result.usage, result.digits)}`,
     ].join("\n");

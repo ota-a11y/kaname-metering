@@ -1611,8 +1611,8 @@ td ul {
 .meter-settings-table { min-width: 720px; }
 .meter-name-editor { display: flex; align-items: center; gap: 6px; }
 .meter-name-editor input { min-width: 96px; width: 100%; font-weight: 700; }
-.unit-assignment-control { display: flex; align-items: center; gap: 7px; }
-.unit-assignment-control select { min-width: 170px; }
+.unit-assignment-control { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.unit-assignment-control select { flex: 1 1 170px; min-width: 0; }
 .unit-assignment-control button { flex: 0 0 auto; padding: 6px 8px; border: 1px solid #168168; border-radius: 4px; color: #0d7058; background: #fff; font-size: 10px; font-weight: 800; white-space: nowrap; }
 .allocation-settings-cell { display: flex; align-items: center; justify-content: center; min-height: 32px; }
 .allocation-settings-cell button { padding: 6px 8px; border: 1px solid #168168; border-radius: 4px; color: #0d7058; background: #fff; font-size: 10px; font-weight: 800; white-space: nowrap; }
