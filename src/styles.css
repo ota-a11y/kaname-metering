@@ -1788,9 +1788,8 @@ td ul {
 .meter-input-table th:first-child, .meter-input-table td.meter-code-cell { text-align: left; }
 .meter-input-table td:nth-child(2) { text-align: left; }
 .meter-input-table .reading-input { width: 100%; max-width: 130px; text-align: right; }
-.meter-reading-table thead th, .meter-input-table thead th { border-right: 1px solid #d6d8d0; }
-.meter-reading-table thead th:last-child, .meter-input-table thead th:last-child { border-right: 0; }
-.meter-reading-table thead th[data-column-group="meter"], .meter-input-table thead th[data-column-group="meter"] { text-align: left; }
+.meter-reading-table thead th, .meter-input-table thead th { text-align: center; }
+.meter-reading-table thead th:not(:last-child)::before, .meter-input-table thead th:not(:last-child)::before { position: absolute; top: 20%; bottom: 20%; right: 0; width: 1px; background: #c8c6a8; content: ""; pointer-events: none; }
 .meter-reading-table td.meter-code-cell { text-align: left; }
 .meter-reading-table td.reading-entry-cell, .meter-reading-table td.reading-value { text-align: right; }
 .meter-reading-table td.meter-usage strong { font-weight: 400; }

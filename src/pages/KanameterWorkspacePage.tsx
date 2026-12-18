@@ -6029,7 +6029,7 @@ function CustomItemTable(props: {
       'meter', 'tenant', 'floor', 'unit', ...(inputShowsReadings ? ['usage', 'usage'] : []), 'usage', 'previous-usage', 'previous-ratio', 'year-usage', 'year-ratio',
     ]}>
       <thead><tr>
-        <ColumnHeader rowSpan={2} textAlign="tenant" columnGroup="meter">メーター番号</ColumnHeader>
+        <ColumnHeader rowSpan={2} columnGroup="meter">メーター番号</ColumnHeader>
         <ColumnHeader rowSpan={2} columnGroup="tenant">テナント名</ColumnHeader>
         <ColumnHeader rowSpan={2} columnGroup="floor">階</ColumnHeader>
         <ColumnHeader rowSpan={2} columnGroup="unit">区画</ColumnHeader>
@@ -6102,7 +6102,7 @@ function CustomItemTable(props: {
             <ColumnHeader rowSpan={2} textAlign="tenant" columnGroup="tenant">テナント名</ColumnHeader>
             <ColumnHeader rowSpan={2} columnGroup="floor">階数</ColumnHeader>
             <ColumnHeader rowSpan={2} columnGroup="unit">区画</ColumnHeader>
-            <ColumnHeader rowSpan={2} textAlign="tenant" columnGroup="meter">メーター番号</ColumnHeader>
+            <ColumnHeader rowSpan={2} columnGroup="meter">メーター番号</ColumnHeader>
             <ColumnHeader rowSpan={showsInclusiveAndExclusiveAmounts ? undefined : 2} colSpan={showsInclusiveAndExclusiveAmounts ? 2 : undefined} textAlign="amount" columnGroup="price">単価</ColumnHeader>
             {showReadings && <ColumnHeader colSpan={2} className="usage-heading">検針値</ColumnHeader>}
             <ColumnHeader rowSpan={showsUnitUsage ? undefined : 2} colSpan={showsUnitUsage ? 2 : undefined} className="usage-heading" columnGroup="usage">使用量</ColumnHeader>
